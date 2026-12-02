@@ -1,4 +1,4 @@
-name: Build MikroskopCam APK
+name: Build MikroskopCam APK & Verify Arduino Firmware
 
 on:
   push:
@@ -6,12 +6,24 @@ on:
   workflow_dispatch:
 
 jobs:
-  build-apk:
+  build-all:
     runs-on: ubuntu-latest
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Verify & Compile Arduino Nano V3 Firmware (.hex)
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/arduino/arduino-cli/master/install.sh | BINDIR=/usr/local/bin sh
+          arduino-cli core update-index
+          arduino-cli core install arduino:avr
+          mkdir -p dist
+          arduino-cli compile --fqbn arduino:avr:nano --warnings all \
+            --output-dir dist/arduino \
+            arduino/mikroskop_nano/mikroskop_nano.ino
+          cp dist/arduino/mikroskop_nano.ino.hex dist/mikroskop_nano.hex
+          ls -lh dist/mikroskop_nano.hex
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -28,14 +40,15 @@ jobs:
         working-directory: android-app
         run: gradle assembleRelease --stacktrace
 
-      - name: Prepare APK Artifact
+      - name: Prepare Artifacts
         run: |
-          mkdir -p dist
-          cp android-app/app/build/outputs/apk/release/app-release.apk dist/MikroskopCam-v1.1.1.apk
+          cp android-app/app/build/outputs/apk/release/app-release.apk dist/MikroskopCam-v1.1.2.apk
 
-      - name: Upload MikroskopCam APK
+      - name: Upload MikroskopCam APK & Arduino HEX
         uses: actions/upload-artifact@v4
         with:
-          name: MikroskopCam-APK
-          path: dist/MikroskopCam-v1.1.1.apk
+          name: MikroskopCam-Bundle
+          path: |
+            dist/MikroskopCam-v1.1.2.apk
+            dist/mikroskop_nano.hex
           retention-days: 30

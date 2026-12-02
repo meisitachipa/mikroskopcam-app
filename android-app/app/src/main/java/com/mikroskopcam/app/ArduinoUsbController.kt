@@ -26,6 +26,7 @@ data class ArduinoTelemetry(
 
 class ArduinoUsbController(
     private val context: Context,
+    private val onConnectedReady: () -> Unit = {},
     private val onTelemetry: (ArduinoTelemetry) -> Unit
 ) : SerialInputOutputManager.Listener {
 
@@ -162,8 +163,14 @@ class ArduinoUsbController(
                 it.start()
             }
             publishState(currentTelemetry.copy(connected = true))
-            // Minta status awal setelah Nano selesai boot
-            mainHandler.postDelayed({ sendRaw("STAT\n") }, 1600)
+            // Tunggu 2.2 detik agar Nano (baik New Bootloader maupun Old Bootloader clone)
+            // selesai auto-reset DTR, lalu sinkronkan kecepatan & mode dari aplikasi!
+            mainHandler.postDelayed({
+                if (serialPort != null) {
+                    onConnectedReady()
+                    sendRaw("STAT\n")
+                }
+            }, 2200L)
         } catch (_: Exception) {
             disconnect()
         }

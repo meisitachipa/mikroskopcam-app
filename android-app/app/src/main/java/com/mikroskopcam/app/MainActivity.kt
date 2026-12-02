@@ -49,6 +49,7 @@ class MainActivity : AppCompatActivity() {
     private var isInverted = false
     private var speedZoom = 55
     private var speedFocus = 45
+    private var currentDriveMode = 1
     private var recSeconds = 0
     private var isRightSidebarOpen = false
     private var isLeftZoomOpen = false
@@ -109,7 +110,17 @@ class MainActivity : AppCompatActivity() {
         applyImmersiveFullscreen()
 
         batteryMonitor = BatteryMonitor(this)
-        usbController = ArduinoUsbController(this) { telemetry ->
+        usbController = ArduinoUsbController(
+            context = this,
+            onConnectedReady = {
+                // Sinkronkan semua pengaturan aktif di aplikasi begitu Nano selesai boot
+                usbController.sendSpeedZoom(speedZoom)
+                usbController.sendSpeedFocus(speedFocus)
+                usbController.sendDriveMode(currentDriveMode)
+                usbController.sendInvertZoom(isInverted)
+                usbController.sendInvertFocus(isInverted)
+            }
+        ) { telemetry ->
             latestTelemetry = telemetry
             binding.usbStatusDot.setBackgroundResource(
                 if (telemetry.connected) R.drawable.bg_dot_online else R.drawable.bg_dot_offline
@@ -497,6 +508,7 @@ class MainActivity : AppCompatActivity() {
                     v.setBackgroundResource(if (i == idx) R.drawable.bg_seg_active else 0)
                     v.setTextColor(Color.parseColor(if (i == idx) "#E0F2FE" else "#94A3B8"))
                 }
+                currentDriveMode = idx
                 usbController.sendDriveMode(idx)
                 showCenterToast(listOf("HEMAT", "HALUS", "KUAT")[idx])
             }

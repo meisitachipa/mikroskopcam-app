@@ -1,9 +1,9 @@
 /*
  * =====================================================================
- *  MIKROSKOP KAMERA HP — FIRMWARE ARDUINO NANO V3 (ATmega328P)
+ *  MIKROSKOP KAMERA HP — FIRMWARE ARDUINO NANO V3 (ATmega328P) v1.2
  *  Driver : 2x Mini L298N (MX1508) untuk Motor Stepper Zoom & Fokus
- *  Koneksi: USB OTG Serial 115200 baud <-> Aplikasi Android
- *  Tanpa library tambahan (langsung compile di Arduino IDE / ArduinoDroid)
+ *  Koneksi: USB OTG Serial 115200 baud <-> Aplikasi Android MikroskopCam
+ *  Status : Tanpa library tambahan — 100% siap ArduinoDroid / Termux / IDE
  * =====================================================================
  *
  *  JALUR PIN ARDUINO NANO V3:
@@ -11,52 +11,56 @@
  *    - D6, D7, D8, D9  -> INT1, INT2, INT3, INT4 Mini L298N #2 (FOKUS)
  *    - GND             -> (-) Charger 5V 2A & (-) kedua Mini L298N
  *    - A0 (opsional)   -> Pembagi tegangan 2x 10k Ohm dari (+) motor
+ *                         (Otomatis terdeteksi V:-- jika A0 dibiarkan kosong)
  *
- *  PERINTAH SERIAL (115200 baud, akhiri dengan Newline / Enter):
- *    Z:20     -> Gerak ZOOM maju 20 langkah (negatif untuk mundur, misal Z:-20)
- *    F:15     -> Gerak FOKUS maju 15 langkah (negatif untuk mundur, misal F:-15)
- *    SZ:50    -> Atur kecepatan ZOOM (1 = paling pelan, 100 = paling cepat aman)
- *    SF:50    -> Atur kecepatan FOKUS (1 = paling pelan, 100 = paling cepat aman)
- *    M:1      -> Mode motor: 0=Hemat (Wave), 1=Halus (Half-Step), 2=Kuat (Full-Step)
- *    IZ:1     -> Balik arah ZOOM (0=normal, 1=terbalik)
- *    IF:1     -> Balik arah FOKUS (0=normal, 1=terbalik)
- *    RZ / RF  -> Reset angka posisi ZOOM / FOKUS ke 0
- *    S        -> STOP darurat semua motor & matikan arus
- *    STAT     -> Minta laporan voltase & status sekarang
- *    PING     -> Balas PONG (cek koneksi aplikasi)
+ *  PROTOKOL SERIAL (115200 baud, diakhiri Newline '\n'):
+ *    Z:<step>   -> Gerak ZOOM relatif (contoh Z:25 atau Z:-25)
+ *    F:<step>   -> Gerak FOKUS relatif (contoh F:10 atau F:-10)
+ *    SZ:<1-100> -> Kecepatan ZOOM dalam batas aman
+ *    SF:<1-100> -> Kecepatan FOKUS dalam batas aman
+ *    M:<0|1|2>  -> Mode: 0=Hemat (Wave), 1=Halus (Half-Step), 2=Kuat (Full)
+ *    IZ:<0|1>   -> Balik arah ZOOM
+ *    IF:<0|1>   -> Balik arah FOKUS
+ *    RZ / RF    -> Reset posisi hitung ZOOM / FOKUS ke 0
+ *    S / STOP   -> Hentikan semua motor seketika & matikan arus (0 mA)
+ *    STAT       -> Kirim laporan telemetri sekarang
+ *    PING       -> Balas PONG
  * =====================================================================
  */
 
+#include <Arduino.h>
+
 // ==================== KONFIGURASI PIN ====================
-const uint8_t ZOOM_PINS[4]  = {2, 3, 4, 5}; // D2, D3, D4, D5 -> Mini L298N #1
-const uint8_t FOKUS_PINS[4] = {6, 7, 8, 9}; // D6, D7, D8, D9 -> Mini L298N #2
+const uint8_t ZOOM_PINS[4]  = {2, 3, 4, 5}; // Mini L298N #1 (ZOOM)
+const uint8_t FOKUS_PINS[4] = {6, 7, 8, 9}; // Mini L298N #2 (FOKUS)
 const uint8_t VOLT_PIN      = A0;           // Opsional: pembagi 2x 10k Ohm
 
 // ==================== BATAS AMAN MOTOR (ANTI KEBAKAR) ====================
-// Jeda antar langkah dalam mikrodetik (us):
-// Makin KECIL angkanya = makin CEPAT. Dibatasi ketat agar motor mini tidak stall/panas.
-const unsigned long MIN_STEP_DELAY_US = 2500UL;  // Batas tercepat aman (~400 step/detik)
-const unsigned long MAX_STEP_DELAY_US = 22000UL; // Batas terlambat (~45 step/detik)
+// Dikalibrasi khusus stepper mini handycam (Half-Step) & sinkron dgn Contrast AF aplikasi:
+// - Speed 1%   = 9500 us/step (~105 half-step/detik, ekstra halus)
+// - Speed 45%  = ~5800 us/step (24 step AF selesai ~139 ms < 175 ms window kamera!)
+// - Speed 100% = 1400 us/step (~715 half-step/detik, batas cepat aman anti-stall)
+const unsigned long MIN_STEP_DELAY_US = 1400UL;
+const unsigned long MAX_STEP_DELAY_US = 9500UL;
 
-// Otomatis matikan arus ke motor (0 mA) setelah berhenti sekian ms:
-const unsigned long IDLE_OFF_MS       = 120UL;
+// Otomatis putus arus ke motor (LOW semua = 0 mA) setelah diam 100 ms:
+const unsigned long IDLE_OFF_MS       = 100UL;
 
-// Batas aman jalan terus-menerus tanpa henti (anti lupa / tombol nyangkut):
+// Proteksi jalan terus-menerus satu arah > 8 detik (anti mentok / tombol nyangkut):
 const unsigned long MAX_CONT_RUN_MS   = 8000UL;
 
-// Batas maksimal langkah dalam 1 perintah:
-const long MAX_SINGLE_CMD_STEPS       = 2000L;
+// Batas antrian langkah tertunda agar responsif (tidak jalan sendiri setelah jari lepas):
+const long MAX_PENDING_STEPS          = 1200L;
 
 // Kalibrasi pembagi tegangan A0 (2x resistor sama besar = faktor 2.0)
-// Ubah sedikit jika angka voltase agak meleset dari multitester (misal 1.98 atau 2.04)
 const float VOLT_DIVIDER_RATIO        = 2.0f;
 const float ADC_REF_VOLT              = 5.0f;
 
-// Interval kirim data status/voltase ke HUD bar atas HP (ms)
-const unsigned long TELEMETRY_MS      = 500UL;
+// Interval kirim status ke HUD transparan aplikasi (ms)
+const unsigned long TELEMETRY_MS      = 450UL;
 
 // ==================== POLA STEPPER BIPOLAR ====================
-// Mode 0: Wave Drive (1 koil aktif — paling hemat arus & paling dingin)
+// Mode 0: Wave Drive (1 koil aktif bergantian — paling hemat arus & paling dingin)
 const uint8_t SEQ_WAVE[4][4] = {
   {1, 0, 0, 0},
   {0, 0, 1, 0},
@@ -64,7 +68,7 @@ const uint8_t SEQ_WAVE[4][4] = {
   {0, 0, 0, 1}
 };
 
-// Mode 1: Half-Step (halus banget untuk fokus mikroskop, default)
+// Mode 1: Half-Step 8-fase (paling halus & minim getaran untuk mikroskop — DEFAULT)
 const uint8_t SEQ_HALF[8][4] = {
   {1, 0, 0, 0},
   {1, 0, 1, 0},
@@ -76,7 +80,7 @@ const uint8_t SEQ_HALF[8][4] = {
   {1, 0, 0, 1}
 };
 
-// Mode 2: Full-Step (2 koil aktif — torsi paling kuat jika mekanik agak seret)
+// Mode 2: Full-Step 2-koil (torsi paling kuat bila mekanik lensa agak berat)
 const uint8_t SEQ_FULL[4][4] = {
   {1, 0, 1, 0},
   {0, 1, 1, 0},
@@ -90,7 +94,8 @@ struct StepperMotor {
   long currentPos;
   long targetPos;
   int8_t seqIndex;
-  uint8_t speedPct;            // 1..100
+  int8_t lastRunDir;
+  uint8_t speedPct;
   unsigned long stepDelayUs;
   unsigned long lastStepUs;
   unsigned long lastActiveMs;
@@ -100,21 +105,19 @@ struct StepperMotor {
   bool invertDir;
 };
 
-StepperMotor motorZoom  = {ZOOM_PINS,  0, 0, 0, 55, 6500UL, 0, 0, 0, false, false, false};
-StepperMotor motorFokus = {FOKUS_PINS, 0, 0, 0, 45, 8500UL, 0, 0, 0, false, false, false};
+StepperMotor motorZoom  = {ZOOM_PINS,  0, 0, 0, 0, 55, 5000UL, 0, 0, 0, false, false, false};
+StepperMotor motorFokus = {FOKUS_PINS, 0, 0, 0, 0, 45, 5800UL, 0, 0, 0, false, false, false};
 
-uint8_t driveMode = 1; // 0=Wave, 1=Half-Step (default), 2=Full-Step
+uint8_t driveMode = 1; // Default: 1 (Half-Step halus)
 unsigned long lastTelemetryMs = 0;
 
-// Buffer perintah serial (tanpa String agar RAM Nano stabil 100%)
-char cmdBuf[40];
+char cmdBuf[48];
 uint8_t cmdLen = 0;
 
-// ==================== FUNGSI BANTU MOTOR ====================
+// ==================== FUNGSI KONTROL MOTOR ====================
 unsigned long speedPctToDelayUs(uint8_t pct) {
   if (pct < 1) pct = 1;
   if (pct > 100) pct = 100;
-  // Pemetaan linear terbalik: pct=1 -> MAX_STEP_DELAY_US, pct=100 -> MIN_STEP_DELAY_US
   return MAX_STEP_DELAY_US - ((unsigned long)(pct - 1) * (MAX_STEP_DELAY_US - MIN_STEP_DELAY_US)) / 99UL;
 }
 
@@ -124,6 +127,7 @@ void releaseMotor(StepperMotor &m) {
   }
   m.energized = false;
   m.running = false;
+  m.lastRunDir = 0;
 }
 
 void applyStepPattern(StepperMotor &m) {
@@ -142,15 +146,24 @@ void applyStepPattern(StepperMotor &m) {
 }
 
 void queueSteps(StepperMotor &m, long deltaSteps) {
-  if (deltaSteps > MAX_SINGLE_CMD_STEPS)  deltaSteps = MAX_SINGLE_CMD_STEPS;
-  if (deltaSteps < -MAX_SINGLE_CMD_STEPS) deltaSteps = -MAX_SINGLE_CMD_STEPS;
   if (deltaSteps == 0) return;
+  if (deltaSteps > MAX_PENDING_STEPS)  deltaSteps = MAX_PENDING_STEPS;
+  if (deltaSteps < -MAX_PENDING_STEPS) deltaSteps = -MAX_PENDING_STEPS;
 
-  if (!m.running) {
+  int8_t cmdDir = (deltaSteps > 0) ? 1 : -1;
+  if (!m.running || cmdDir != m.lastRunDir) {
     m.runStartMs = millis();
+    m.lastRunDir = cmdDir;
   }
-  m.targetPos = m.currentPos + deltaSteps;
-  m.running = true;
+
+  // Akumulasi langkah akurat (mendukung Bar Volume USB, Tap +/-, dan Contrast AF)
+  long newTarget = m.targetPos + deltaSteps;
+  long pending = newTarget - m.currentPos;
+  if (pending > MAX_PENDING_STEPS)  newTarget = m.currentPos + MAX_PENDING_STEPS;
+  if (pending < -MAX_PENDING_STEPS) newTarget = m.currentPos - MAX_PENDING_STEPS;
+
+  m.targetPos = newTarget;
+  m.running = (m.targetPos != m.currentPos);
 }
 
 void updateMotor(StepperMotor &m) {
@@ -158,7 +171,7 @@ void updateMotor(StepperMotor &m) {
   unsigned long nowMs = millis();
 
   if (m.currentPos != m.targetPos) {
-    // Proteksi anti-nyangkut: hentikan jika jalan terus > MAX_CONT_RUN_MS
+    // Proteksi anti-nyangkut satu arah > 8 detik
     if (m.running && (nowMs - m.runStartMs >= MAX_CONT_RUN_MS)) {
       m.targetPos = m.currentPos;
       releaseMotor(m);
@@ -181,7 +194,7 @@ void updateMotor(StepperMotor &m) {
     }
   } else {
     m.running = false;
-    // Auto-Off: matikan arus kumparan begitu selesai bergerak (0 mA, motor adem!)
+    // Auto-Off: putus arus kumparan ke 0 mA begitu selesai bergerak
     if (m.energized && (nowMs - m.lastActiveMs >= IDLE_OFF_MS)) {
       releaseMotor(m);
     }
@@ -195,8 +208,25 @@ void stopAllMotors() {
   releaseMotor(motorFokus);
 }
 
-// ==================== BACA VOLTASE A0 ====================
+// ==================== BACA VOLTASE A0 (DETEKSI PIN KOSONG OTOMATIS) ====================
+// Mengembalikan nilai voltase asli jika pembagi resistor terpasang,
+// atau -1.0f jika pin A0 dibiarkan kosong (floating) agar tidak tampil angka palsu.
 float readMotorVoltage() {
+  // Uji cepat menggunakan pull-up internal (~35k Ohm) selama 60 mikrodetik:
+  // Jika A0 kosong (floating), tegangan langsung naik ke ~5V (ADC >= 1010).
+  // Jika dipasang 2x resistor pembagi (misal 2x 10k Ohm), ADC tertahan jauh di bawah 900.
+  pinMode(VOLT_PIN, INPUT_PULLUP);
+  delayMicroseconds(60);
+  int pullCheck = analogRead(VOLT_PIN);
+  pinMode(VOLT_PIN, INPUT);
+  delayMicroseconds(80);
+
+  if (pullCheck >= 1010) {
+    return -1.0f; // Pin A0 kosong / tidak dipasang resistor
+  }
+
+  // Buang 1 pembacaan transisi, lalu rata-ratakan 8 sampel bersih
+  (void)analogRead(VOLT_PIN);
   long sum = 0;
   for (uint8_t i = 0; i < 8; i++) {
     sum += analogRead(VOLT_PIN);
@@ -215,10 +245,15 @@ void sendTelemetry() {
   else if (zRun)         st = "ZOOM";
   else if (fRun)         st = "FOKUS";
 
-  // Format ringan untuk HUD bar atas aplikasi Android:
-  // Contoh: T,V:4.28,Z:120,F:-35,ST:IDLE
+  // Format telemetri ke aplikasi Android MikroskopCam:
+  // Dengan A0 terpasang : T,V:4.28,Z:120,F:-35,ST:IDLE
+  // Dengan A0 kosong    : T,V:--,Z:120,F:-35,ST:IDLE
   Serial.print(F("T,V:"));
-  Serial.print(v, 2);
+  if (v >= 0.0f) {
+    Serial.print(v, 2);
+  } else {
+    Serial.print(F("--"));
+  }
   Serial.print(F(",Z:"));
   Serial.print(motorZoom.currentPos);
   Serial.print(F(",F:"));
@@ -227,13 +262,11 @@ void sendTelemetry() {
   Serial.println(st);
 }
 
-// ==================== PROSES PERINTAH SERIAL ====================
+// ==================== PARSER PERINTAH SERIAL ====================
 void handleCommand(char* line) {
-  // Trim spasi/CR di awal atau akhir
   while (*line == ' ' || *line == '\t') line++;
   if (*line == '\0') return;
 
-  // Ubah huruf kecil jadi besar supaya gampang dites manual di Serial Monitor
   for (char* p = line; *p; p++) {
     if (*p >= 'a' && *p <= 'z') *p = *p - 'a' + 'A';
   }
@@ -260,12 +293,10 @@ void handleCommand(char* line) {
     Serial.println(F("OK:RF"));
   }
   else if (strncmp(line, "Z:", 2) == 0) {
-    long steps = atol(line + 2);
-    queueSteps(motorZoom, steps);
+    queueSteps(motorZoom, atol(line + 2));
   }
   else if (strncmp(line, "F:", 2) == 0) {
-    long steps = atol(line + 2);
-    queueSteps(motorFokus, steps);
+    queueSteps(motorFokus, atol(line + 2));
   }
   else if (strncmp(line, "SZ:", 3) == 0) {
     int spd = atoi(line + 3);
@@ -334,8 +365,8 @@ void setup() {
   motorFokus.stepDelayUs = speedPctToDelayUs(motorFokus.speedPct);
 
   Serial.begin(115200);
-  delay(100);
-  Serial.println(F("READY:MIKROSKOP_NANO_V1"));
+  delay(80);
+  Serial.println(F("READY:MIKROSKOP_NANO_V1.2"));
   sendTelemetry();
 }
 
