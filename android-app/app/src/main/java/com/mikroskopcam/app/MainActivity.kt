@@ -50,6 +50,10 @@ class MainActivity : AppCompatActivity() {
     private var speedZoom = 55
     private var speedFocus = 45
     private var recSeconds = 0
+    private var isRightSidebarOpen = false
+    private var isLeftZoomOpen = false
+    private var usbZoomBarSteps = 0
+    private var lastUsbBarCmdMs = 0L
 
     // Gesture tracking
     private var touchDownX = 0f
@@ -136,6 +140,7 @@ class MainActivity : AppCompatActivity() {
         )
 
         setupGestures()
+        setupLeftZoomPanel()
         setupSidebarControls()
         ensurePermissionsAndStart()
     }
@@ -344,11 +349,59 @@ class MainActivity : AppCompatActivity() {
         autofocus.start(nx, ny)
     }
 
+    // ==================== PANEL KIRI: 2 BAR VOLUME ZOOM (USB & HP) ====================
+    private fun setupLeftZoomPanel() {
+        binding.leftZoomTab.setOnClickListener { setLeftZoomOpen(true) }
+        binding.btnCloseLeftZoom.setOnClickListener { setLeftZoomOpen(false) }
+
+        // Batang 1: Zoom Optik Lensa Handycam via USB Arduino (Biru Cyan)
+        binding.barZoomUsb.apply {
+            fillColor = Color.parseColor("#CC38BDF8")
+            bottomTitle = "USB"
+            valueLabel = "0%"
+            setProgressSilently(0f)
+            onProgressChanged = { prog, fromUser ->
+                val pct = (prog * 100f).roundToInt()
+                valueLabel = "$pct%"
+                if (fromUser) {
+                    val targetSteps = (prog * 1000f).roundToInt()
+                    val now = System.currentTimeMillis()
+                    if (now - lastUsbBarCmdMs >= 45L || pct == 0 || pct == 100) {
+                        val delta = targetSteps - usbZoomBarSteps
+                        if (abs(delta) >= 3) {
+                            lastUsbBarCmdMs = now
+                            usbZoomBarSteps = targetSteps
+                            usbController.sendZoom(delta)
+                        }
+                    }
+                }
+            }
+        }
+
+        // Batang 2: Zoom Kamera HP Asli via Camera2 SCALER_CROP_REGION (Hijau)
+        binding.barZoomHp.apply {
+            fillColor = Color.parseColor("#CC4ADE80")
+            bottomTitle = "HP"
+            valueLabel = "1.0x"
+            setProgressSilently(0f)
+            onProgressChanged = { prog, fromUser ->
+                if (fromUser) {
+                    val z = cameraController.setCameraZoomFraction(prog)
+                    valueLabel = String.format(Locale.US, "%.1fx", z)
+                    updateHudBar()
+                }
+            }
+        }
+    }
+
     // ==================== SIDEBAR PRO CONTROLS ====================
     private fun setupSidebarControls() {
         binding.sideTab.setOnClickListener { setSidebarOpen(true) }
         binding.btnCloseSidebar.setOnClickListener { setSidebarOpen(false) }
-        binding.sidebarBackdrop.setOnClickListener { setSidebarOpen(false) }
+        binding.sidebarBackdrop.setOnClickListener {
+            if (isRightSidebarOpen) setSidebarOpen(false)
+            if (isLeftZoomOpen) setLeftZoomOpen(false)
+        }
 
         // Stepper fine buttons
         binding.btnZoomIn.setOnClickListener {
@@ -535,6 +588,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun setSidebarOpen(open: Boolean) {
+        if (open && isLeftZoomOpen) {
+            setLeftZoomOpen(false)
+        }
+        isRightSidebarOpen = open
         if (open) {
             binding.sidebarBackdrop.visibility = View.VISIBLE
             binding.sidebarPanel.visibility = View.VISIBLE
@@ -544,8 +601,28 @@ class MainActivity : AppCompatActivity() {
         } else {
             binding.sidebarPanel.animate().translationX(280f).setDuration(180).withEndAction {
                 binding.sidebarPanel.visibility = View.GONE
-                binding.sidebarBackdrop.visibility = View.GONE
+                if (!isLeftZoomOpen) binding.sidebarBackdrop.visibility = View.GONE
                 binding.sideTab.visibility = View.VISIBLE
+            }.start()
+        }
+    }
+
+    private fun setLeftZoomOpen(open: Boolean) {
+        if (open && isRightSidebarOpen) {
+            setSidebarOpen(false)
+        }
+        isLeftZoomOpen = open
+        if (open) {
+            binding.sidebarBackdrop.visibility = View.VISIBLE
+            binding.leftZoomPanel.visibility = View.VISIBLE
+            binding.leftZoomTab.visibility = View.GONE
+            binding.leftZoomPanel.translationX = -220f
+            binding.leftZoomPanel.animate().translationX(0f).setDuration(200).start()
+        } else {
+            binding.leftZoomPanel.animate().translationX(-220f).setDuration(180).withEndAction {
+                binding.leftZoomPanel.visibility = View.GONE
+                if (!isRightSidebarOpen) binding.sidebarBackdrop.visibility = View.GONE
+                binding.leftZoomTab.visibility = View.VISIBLE
             }.start()
         }
     }
@@ -561,9 +638,10 @@ class MainActivity : AppCompatActivity() {
         val hpTemp = String.format(Locale.US, "%.0f°C", batt.tempC)
         val zPos = latestTelemetry.zoomPos
         val fPos = latestTelemetry.focusPos
+        val camZ = String.format(Locale.US, "%.1fx", cameraController.cameraZoomFactor)
 
         binding.hudText.text =
-            "$usbTxt │ $motorV $motorSt │ HP $hpV $hpMa $hpTemp ${batt.percent}% │ Z:$zPos F:$fPos"
+            "$usbTxt │ $motorV $motorSt │ HP $hpV $hpMa $hpTemp ${batt.percent}% │ Z:$zPos ($camZ) F:$fPos"
     }
 
     private fun showCenterToast(msg: String) {

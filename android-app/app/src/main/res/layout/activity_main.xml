@@ -142,7 +142,25 @@
             android:visibility="gone" />
     </LinearLayout>
 
-    <!-- Single Sleek Side Pull-Tab -->
+    <!-- Left Sleek Pull-Tab (Panel 2 Bar Volume Zoom) -->
+    <FrameLayout
+        android:id="@+id/leftZoomTab"
+        android:layout_width="22dp"
+        android:layout_height="64dp"
+        android:layout_gravity="start|center_vertical"
+        android:background="@drawable/bg_left_tab"
+        android:clickable="true"
+        android:focusable="true">
+
+        <ImageView
+            android:layout_width="15dp"
+            android:layout_height="15dp"
+            android:layout_gravity="center"
+            app:srcCompat="@drawable/ic_chevron_right"
+            android:contentDescription="Buka Panel Zoom" />
+    </FrameLayout>
+
+    <!-- Single Sleek Side Pull-Tab (Right) -->
     <FrameLayout
         android:id="@+id/sideTab"
         android:layout_width="22dp"
@@ -167,6 +185,74 @@
         android:layout_height="match_parent"
         android:background="#38000000"
         android:visibility="gone" />
+
+    <!-- Left Floating Dual Vertical Volume Zoom Panel (USB + HP) -->
+    <LinearLayout
+        android:id="@+id/leftZoomPanel"
+        android:layout_width="124dp"
+        android:layout_height="wrap_content"
+        android:layout_gravity="start|center_vertical"
+        android:layout_marginStart="10dp"
+        android:background="@drawable/bg_sidebar_glass"
+        android:orientation="vertical"
+        android:padding="10dp"
+        android:visibility="gone">
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="26dp"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
+            android:layout_marginBottom="8dp">
+
+            <TextView
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:text="ZOOM"
+                android:textSize="11sp"
+                android:textStyle="bold"
+                android:letterSpacing="0.08"
+                android:textColor="#E2E8F0" />
+
+            <FrameLayout
+                android:id="@+id/btnCloseLeftZoom"
+                android:layout_width="24dp"
+                android:layout_height="24dp"
+                android:background="@drawable/bg_tile"
+                android:clickable="true"
+                android:focusable="true">
+
+                <ImageView
+                    android:layout_width="12dp"
+                    android:layout_height="12dp"
+                    android:layout_gravity="center"
+                    app:srcCompat="@drawable/ic_close"
+                    android:contentDescription="Tutup Zoom" />
+            </FrameLayout>
+        </LinearLayout>
+
+        <!-- 2 Batang Volume Vertikal Berjejer: USB & HP -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="210dp"
+            android:orientation="horizontal">
+
+            <com.mikroskopcam.app.VerticalVolumeBarView
+                android:id="@+id/barZoomUsb"
+                android:layout_width="0dp"
+                android:layout_height="match_parent"
+                android:layout_weight="1"
+                android:layout_marginEnd="4dp" />
+
+            <com.mikroskopcam.app.VerticalVolumeBarView
+                android:id="@+id/barZoomHp"
+                android:layout_width="0dp"
+                android:layout_height="match_parent"
+                android:layout_weight="1"
+                android:layout_marginStart="4dp" />
+        </LinearLayout>
+    </LinearLayout>
 
     <!-- Pro Floating Frosted Sidebar Panel -->
     <ScrollView

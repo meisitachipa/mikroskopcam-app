@@ -4,5 +4,6 @@ android-app/build/
 android-app/app/build/
 android-app/.idea/
 *.iml
+*.apk
 dist/
 .DS_Store

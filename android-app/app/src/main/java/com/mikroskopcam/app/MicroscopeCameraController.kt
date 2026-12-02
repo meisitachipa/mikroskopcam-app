@@ -5,6 +5,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.ImageFormat
 import android.graphics.Matrix
+import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.SurfaceTexture
 import android.hardware.camera2.CameraCaptureSession
@@ -47,6 +48,11 @@ class MicroscopeCameraController(
     private var cameraId: String? = null
     private var sensorOrientation = 90
     private var aeRange: Range<Int> = Range(0, 0)
+    private var sensorActiveRect: Rect? = null
+    var maxCameraZoom: Float = 6.0f
+        private set
+    var cameraZoomFactor: Float = 1.0f
+        private set
     private var previewSize = Size(1280, 720)
     private var videoSize = Size(1280, 720)
 
@@ -129,6 +135,9 @@ class MicroscopeCameraController(
             val chars = cameraManager.getCameraCharacteristics(chosenId)
             sensorOrientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
             aeRange = chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE) ?: Range(0, 0)
+            sensorActiveRect = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
+            val hwMaxZoom = chars.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 4.0f
+            maxCameraZoom = hwMaxZoom.coerceIn(2.0f, 8.0f)
 
             val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
             if (map != null) {
@@ -258,6 +267,39 @@ class MicroscopeCameraController(
                 .coerceIn(minAe, maxAe)
             builder.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, aeVal)
         }
+
+        // Terapkan Zoom Kamera HP asli (SCALER_CROP_REGION — kompatibel Android 5 API 21 s/d Android 16)
+        val active = sensorActiveRect
+        if (active != null && active.width() > 64 && active.height() > 64) {
+            val z = cameraZoomFactor.coerceIn(1.0f, maxCameraZoom)
+            val cropW = (active.width() / z).toInt().coerceAtLeast(64)
+            val cropH = (active.height() / z).toInt().coerceAtLeast(64)
+            val left = active.centerX() - cropW / 2
+            val top = active.centerY() - cropH / 2
+            val cropRect = Rect(left, top, left + cropW, top + cropH)
+            try {
+                builder.set(CaptureRequest.SCALER_CROP_REGION, cropRect)
+            } catch (_: Exception) {}
+        }
+    }
+
+    /**
+     * Atur Zoom Kamera HP dari bar vertikal (0.0 = 1.0x, 1.0 = maxCameraZoom).
+     */
+    fun setCameraZoomFraction(fraction: Float): Float {
+        val f = fraction.coerceIn(0f, 1f)
+        cameraZoomFactor = 1.0f + f * (maxCameraZoom - 1.0f)
+        val session = captureSession
+        val builder = previewBuilder
+        if (session != null && builder != null) {
+            applyManualFocusAndExposure(builder)
+            if (!isFrozen) {
+                try {
+                    session.setRepeatingRequest(builder.build(), null, bgHandler)
+                } catch (_: Exception) {}
+            }
+        }
+        return cameraZoomFactor
     }
 
     fun setExposurePercent(pct: Int) {

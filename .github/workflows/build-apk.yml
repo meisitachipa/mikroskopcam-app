@@ -31,11 +31,11 @@ jobs:
       - name: Prepare APK Artifact
         run: |
           mkdir -p dist
-          cp android-app/app/build/outputs/apk/release/app-release.apk dist/MikroskopCam-v1.0.0.apk
+          cp android-app/app/build/outputs/apk/release/app-release.apk dist/MikroskopCam-v1.1.0.apk
 
       - name: Upload MikroskopCam APK
         uses: actions/upload-artifact@v4
         with:
           name: MikroskopCam-APK
-          path: dist/MikroskopCam-v1.0.0.apk
+          path: dist/MikroskopCam-v1.1.0.apk
           retention-days: 30
