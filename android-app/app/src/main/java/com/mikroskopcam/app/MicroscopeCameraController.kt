@@ -2,11 +2,9 @@ package com.mikroskopcam.app
 
 import android.annotation.SuppressLint
 import android.content.Context
-import android.graphics.Bitmap
 import android.graphics.ImageFormat
 import android.graphics.Matrix
 import android.graphics.Rect
-import android.graphics.RectF
 import android.graphics.SurfaceTexture
 import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
@@ -14,6 +12,10 @@ import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CameraMetadata
 import android.hardware.camera2.CaptureRequest
+import android.hardware.camera2.CaptureResult
+import android.hardware.camera2.TotalCaptureResult
+import android.hardware.camera2.params.MeteringRectangle
+import android.hardware.display.DisplayManager
 import android.media.Image
 import android.media.ImageReader
 import android.media.MediaRecorder
@@ -23,15 +25,16 @@ import android.os.HandlerThread
 import android.os.Looper
 import android.util.Range
 import android.util.Size
+import android.view.Display
 import android.view.Surface
 import android.view.TextureView
 import android.view.WindowManager
 
 /**
  * Controller Camera2 API (Android 5 API 21 - Android 16 API 36).
- * - Mematikan autofokus bawaan HP (CONTROL_AF_MODE_OFF)
- * - Mendukung frame ringan untuk Tap-to-Focus deteksi ketajaman
- * - Mendukung Exposure, Putar 90°, Mirror, Freeze, Foto & Rekam Video MP4 ke Galeri
+ * - Mode USB Terhubung (Lensa Handycam): AF bawaan HP dimatikan total (CONTROL_AF_MODE_OFF).
+ * - Mode Tanpa USB (Kamera HP Bawaan): Mendukung One-Shot Tap-to-Focus & Fokus Manual Kamera HP.
+ * - Center-Crop proporsional 1:1 bebas gepeng/wide di Portrait maupun Landscape.
  */
 class MicroscopeCameraController(
     private val context: Context,
@@ -40,7 +43,18 @@ class MicroscopeCameraController(
     private val onError: (String) -> Unit
 ) {
     private val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+    private val displayManager = context.getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
     private val mainHandler = Handler(Looper.getMainLooper())
+
+    private val displayListener = object : DisplayManager.DisplayListener {
+        override fun onDisplayAdded(displayId: Int) {}
+        override fun onDisplayRemoved(displayId: Int) {}
+        override fun onDisplayChanged(displayId: Int) {
+            if (displayId == Display.DEFAULT_DISPLAY) {
+                configureTransform(textureView.width, textureView.height)
+            }
+        }
+    }
 
     private var bgThread: HandlerThread? = null
     private var bgHandler: Handler? = null
@@ -49,20 +63,39 @@ class MicroscopeCameraController(
     private var sensorOrientation = 90
     private var aeRange: Range<Int> = Range(0, 0)
     private var sensorActiveRect: Rect? = null
+    private var minFocusDistance: Float = 0f
+    private var maxAfRegions: Int = 0
+    private var availableAfModes: IntArray = intArrayOf()
+
     var maxCameraZoom: Float = 6.0f
         private set
     var cameraZoomFactor: Float = 1.0f
         private set
-    private var previewSize = Size(1280, 720)
+
+    // Fokus manual kamera HP saat tanpa USB (0.0 = jauh, 1.0 = makro terdekat)
+    var phoneFocusFraction: Float = 0.25f
+        private set
+    private var usePhoneManualFocus = false
+    private var usbHandycamMode = false
+
+    private var previewSize = Size(1920, 1080)
     private var videoSize = Size(1280, 720)
 
     private var cameraDevice: CameraDevice? = null
     private var captureSession: CameraCaptureSession? = null
     private var previewBuilder: CaptureRequest.Builder? = null
+    private var previewSurfaceRef: Surface? = null
     private var afImageReader: ImageReader? = null
 
     private var mediaRecorder: MediaRecorder? = null
     private var currentVideoTarget: VideoOutputTarget? = null
+
+    private var phoneAfDoneCallback: ((Boolean) -> Unit)? = null
+    private val phoneAfTimeoutRunnable = Runnable {
+        val cb = phoneAfDoneCallback
+        phoneAfDoneCallback = null
+        cb?.invoke(true)
+    }
 
     @Volatile
     var isRecording = false
@@ -77,8 +110,20 @@ class MicroscopeCameraController(
     var isFrozen = false
         private set
 
+    init {
+        // Selalu perbarui skala proporsional setiap kali ukuran layar berubah (rotasi Portrait <-> Landscape)
+        textureView.addOnLayoutChangeListener { _, left, top, right, bottom, _, _, _, _ ->
+            val w = right - left
+            val h = bottom - top
+            if (w > 0 && h > 0) {
+                configureTransform(w, h)
+            }
+        }
+    }
+
     fun start() {
         startBackgroundThread()
+        displayManager.registerDisplayListener(displayListener, mainHandler)
         if (textureView.isAvailable) {
             openCamera(textureView.width, textureView.height)
         } else {
@@ -87,11 +132,27 @@ class MicroscopeCameraController(
     }
 
     fun stop() {
+        try { displayManager.unregisterDisplayListener(displayListener) } catch (_: Exception) {}
+        mainHandler.removeCallbacks(phoneAfTimeoutRunnable)
+        phoneAfDoneCallback = null
         if (isRecording) {
             stopRecording(save = true)
         }
         closeCamera()
         stopBackgroundThread()
+    }
+
+    /**
+     * Saat USB Arduino terhubung -> matikan AF bawaan HP (pakai lensa handycam).
+     * Saat USB tidak terhubung -> aktifkan fokus kamera HP agar tajam waktu dipakai langsung.
+     */
+    fun setUsbHandycamMode(connected: Boolean) {
+        if (usbHandycamMode == connected) return
+        usbHandycamMode = connected
+        if (connected) {
+            usePhoneManualFocus = false
+        }
+        refreshRepeatingPreview()
     }
 
     private val surfaceListener = object : TextureView.SurfaceTextureListener {
@@ -136,6 +197,10 @@ class MicroscopeCameraController(
             sensorOrientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
             aeRange = chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE) ?: Range(0, 0)
             sensorActiveRect = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
+            minFocusDistance = chars.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
+            maxAfRegions = chars.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF) ?: 0
+            availableAfModes = chars.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES) ?: intArrayOf()
+
             val hwMaxZoom = chars.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 4.0f
             maxCameraZoom = hwMaxZoom.coerceIn(2.0f, 8.0f)
 
@@ -183,6 +248,14 @@ class MicroscopeCameraController(
     }
 
     private fun chooseOptimalSize(choices: Array<Size>, maxW: Int, maxH: Int): Size {
+        // Utamakan rasio 16:9 agar bidang pandang lebar & tajam
+        val sixteenNine = choices.filter {
+            it.width <= maxW && it.height <= maxH &&
+                kotlin.math.abs((it.width.toFloat() / it.height) - (16f / 9f)) < 0.08f
+        }
+        if (sixteenNine.isNotEmpty()) {
+            return sixteenNine.maxByOrNull { it.width * it.height }!!
+        }
         val filtered = choices.filter { it.width <= maxW && it.height <= maxH }
         return filtered.maxByOrNull { it.width * it.height }
             ?: choices.minByOrNull { it.width * it.height }
@@ -198,8 +271,8 @@ class MicroscopeCameraController(
         try {
             texture.setDefaultBufferSize(previewSize.width, previewSize.height)
             val previewSurface = Surface(texture)
+            previewSurfaceRef = previewSurface
 
-            // ImageReader kecil 320x240 khusus hitung ketajaman Autofokus (super ringan di Android 5-16)
             afImageReader?.close()
             afImageReader = ImageReader.newInstance(320, 240, ImageFormat.YUV_420_888, 2).apply {
                 setOnImageAvailableListener({ reader ->
@@ -218,7 +291,7 @@ class MicroscopeCameraController(
             val builder = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
                 addTarget(previewSurface)
                 addTarget(afSurface)
-                applyManualFocusAndExposure(this)
+                applyRequestSettings(this)
             }
             previewBuilder = builder
 
@@ -235,6 +308,10 @@ class MicroscopeCameraController(
                         }
                         mainHandler.post {
                             configureTransform(textureView.width, textureView.height)
+                            // Jika tanpa USB, lakukan fokus awal sekali di tengah supaya gambar langsung tajam!
+                            if (!usbHandycamMode && !usePhoneManualFocus) {
+                                triggerPhoneTapToFocus(0.5f, 0.5f, null)
+                            }
                         }
                     }
 
@@ -249,18 +326,37 @@ class MicroscopeCameraController(
         }
     }
 
-    private fun applyManualFocusAndExposure(builder: CaptureRequest.Builder) {
-        // Matikan autofokus bawaan HP 100% — fokus murni dikendalikan motor lensa handycam
-        builder.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF)
-        try {
-            builder.set(CaptureRequest.LENS_FOCUS_DISTANCE, 0f)
-        } catch (_: Exception) {}
+    private fun applyRequestSettings(builder: CaptureRequest.Builder) {
+        if (usbHandycamMode) {
+            // USB Arduino nyolok -> Matikan AF bawaan HP 100%, fokus dikendalikan lensa handycam
+            builder.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF)
+            try {
+                builder.set(CaptureRequest.LENS_FOCUS_DISTANCE, 0f)
+            } catch (_: Exception) {}
+        } else if (usePhoneManualFocus && minFocusDistance > 0f && availableAfModes.contains(CameraMetadata.CONTROL_AF_MODE_OFF)) {
+            // Mode geser fokus manual di kamera HP (tanpa USB)
+            builder.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF)
+            val dist = (phoneFocusFraction.coerceIn(0f, 1f)) * minFocusDistance
+            try {
+                builder.set(CaptureRequest.LENS_FOCUS_DISTANCE, dist)
+            } catch (_: Exception) {}
+        } else {
+            // Mode Tap-to-Focus One-Shot di kamera HP (tidak jalan sendiri saat tangan lewat!)
+            val mode = when {
+                availableAfModes.contains(CameraMetadata.CONTROL_AF_MODE_AUTO) ->
+                    CameraMetadata.CONTROL_AF_MODE_AUTO
+                availableAfModes.contains(CameraMetadata.CONTROL_AF_MODE_MACRO) ->
+                    CameraMetadata.CONTROL_AF_MODE_MACRO
+                else -> CameraMetadata.CONTROL_AF_MODE_OFF
+            }
+            builder.set(CaptureRequest.CONTROL_AF_MODE, mode)
+        }
 
+        // Exposure
         builder.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON)
         val minAe = aeRange.lower
         val maxAe = aeRange.upper
         if (maxAe > minAe) {
-            // Map 50..160% ke range exposure kamera (100% = 0)
             val norm = (exposurePercent - 100) / 60f
             val aeVal = (norm * maxOf(kotlin.math.abs(minAe), kotlin.math.abs(maxAe)))
                 .toInt()
@@ -268,45 +364,30 @@ class MicroscopeCameraController(
             builder.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, aeVal)
         }
 
-        // Terapkan Zoom Kamera HP asli (SCALER_CROP_REGION — kompatibel Android 5 API 21 s/d Android 16)
-        val active = sensorActiveRect
-        if (active != null && active.width() > 64 && active.height() > 64) {
-            val z = cameraZoomFactor.coerceIn(1.0f, maxCameraZoom)
-            val cropW = (active.width() / z).toInt().coerceAtLeast(64)
-            val cropH = (active.height() / z).toInt().coerceAtLeast(64)
-            val left = active.centerX() - cropW / 2
-            val top = active.centerY() - cropH / 2
-            val cropRect = Rect(left, top, left + cropW, top + cropH)
+        // Zoom Kamera HP asli (SCALER_CROP_REGION)
+        val cropRect = currentCropRect()
+        if (cropRect != null) {
             try {
                 builder.set(CaptureRequest.SCALER_CROP_REGION, cropRect)
             } catch (_: Exception) {}
         }
     }
 
-    /**
-     * Atur Zoom Kamera HP dari bar vertikal (0.0 = 1.0x, 1.0 = maxCameraZoom).
-     */
-    fun setCameraZoomFraction(fraction: Float): Float {
-        val f = fraction.coerceIn(0f, 1f)
-        cameraZoomFactor = 1.0f + f * (maxCameraZoom - 1.0f)
-        val session = captureSession
-        val builder = previewBuilder
-        if (session != null && builder != null) {
-            applyManualFocusAndExposure(builder)
-            if (!isFrozen) {
-                try {
-                    session.setRepeatingRequest(builder.build(), null, bgHandler)
-                } catch (_: Exception) {}
-            }
-        }
-        return cameraZoomFactor
+    private fun currentCropRect(): Rect? {
+        val active = sensorActiveRect ?: return null
+        if (active.width() <= 64 || active.height() <= 64) return null
+        val z = cameraZoomFactor.coerceIn(1.0f, maxCameraZoom)
+        val cropW = (active.width() / z).toInt().coerceAtLeast(64)
+        val cropH = (active.height() / z).toInt().coerceAtLeast(64)
+        val left = active.centerX() - cropW / 2
+        val top = active.centerY() - cropH / 2
+        return Rect(left, top, left + cropW, top + cropH)
     }
 
-    fun setExposurePercent(pct: Int) {
-        exposurePercent = pct.coerceIn(50, 160)
+    private fun refreshRepeatingPreview() {
         val session = captureSession ?: return
         val builder = previewBuilder ?: return
-        applyManualFocusAndExposure(builder)
+        applyRequestSettings(builder)
         if (!isFrozen) {
             try {
                 session.setRepeatingRequest(builder.build(), null, bgHandler)
@@ -314,16 +395,107 @@ class MicroscopeCameraController(
         }
     }
 
+    /**
+     * One-Shot Tap-to-Focus menggunakan sensor autofokus kamera HP (saat USB Arduino belum dicolok).
+     * Fokus sekali lalu KUNCI diam — tidak berubah walau tangan/blower lewat.
+     */
+    fun triggerPhoneTapToFocus(normX: Float, normY: Float, onDone: ((Boolean) -> Unit)?) {
+        val session = captureSession ?: run { onDone?.invoke(false); return }
+        val builder = previewBuilder ?: run { onDone?.invoke(false); return }
+        if (isFrozen) { onDone?.invoke(false); return }
+
+        usePhoneManualFocus = false
+        applyRequestSettings(builder)
+
+        val regionRect = currentCropRect() ?: sensorActiveRect
+        if (regionRect != null && maxAfRegions > 0) {
+            val boxW = (regionRect.width() * 0.18f).toInt().coerceAtLeast(32)
+            val boxH = (regionRect.height() * 0.18f).toInt().coerceAtLeast(32)
+            val cx = (regionRect.left + regionRect.width() * normX.coerceIn(0.1f, 0.9f)).toInt()
+            val cy = (regionRect.top + regionRect.height() * normY.coerceIn(0.1f, 0.9f)).toInt()
+            val left = (cx - boxW / 2).coerceIn(regionRect.left, regionRect.right - boxW)
+            val top = (cy - boxH / 2).coerceIn(regionRect.top, regionRect.bottom - boxH)
+            val meter = MeteringRectangle(Rect(left, top, left + boxW, top + boxH), MeteringRectangle.METERING_WEIGHT_MAX - 1)
+            try {
+                builder.set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(meter))
+            } catch (_: Exception) {}
+        }
+
+        mainHandler.removeCallbacks(phoneAfTimeoutRunnable)
+        phoneAfDoneCallback = onDone
+        if (onDone != null) {
+            mainHandler.postDelayed(phoneAfTimeoutRunnable, 1400L)
+        }
+
+        val afCallback = object : CameraCaptureSession.CaptureCallback() {
+            override fun onCaptureCompleted(
+                s: CameraCaptureSession,
+                req: CaptureRequest,
+                result: TotalCaptureResult
+            ) {
+                val state = result.get(CaptureResult.CONTROL_AF_STATE) ?: return
+                if (state == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED ||
+                    state == CaptureResult.CONTROL_AF_STATE_NOT_FOCUSED_LOCKED
+                ) {
+                    val cb = phoneAfDoneCallback ?: return
+                    phoneAfDoneCallback = null
+                    mainHandler.removeCallbacks(phoneAfTimeoutRunnable)
+                    val ok = (state == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED)
+                    mainHandler.post { cb.invoke(ok) }
+                }
+            }
+        }
+
+        try {
+            // Reset trigger lama lalu mulai One-Shot AF baru
+            builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_CANCEL)
+            session.capture(builder.build(), null, bgHandler)
+
+            builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_START)
+            session.capture(builder.build(), afCallback, bgHandler)
+
+            builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_IDLE)
+            session.setRepeatingRequest(builder.build(), afCallback, bgHandler)
+        } catch (_: Exception) {
+            mainHandler.removeCallbacks(phoneAfTimeoutRunnable)
+            phoneAfDoneCallback = null
+            onDone?.invoke(false)
+        }
+    }
+
+    /**
+     * Geser fokus manual kamera HP (saat USB Arduino belum dicolok).
+     * Mengembalikan true jika kamera HP mendukung manual focus distance.
+     */
+    fun adjustPhoneManualFocus(deltaFraction: Float): Boolean {
+        if (minFocusDistance <= 0f || !availableAfModes.contains(CameraMetadata.CONTROL_AF_MODE_OFF)) {
+            return false
+        }
+        usePhoneManualFocus = true
+        phoneFocusFraction = (phoneFocusFraction + deltaFraction).coerceIn(0f, 1f)
+        refreshRepeatingPreview()
+        return true
+    }
+
+    fun setCameraZoomFraction(fraction: Float): Float {
+        val f = fraction.coerceIn(0f, 1f)
+        cameraZoomFactor = 1.0f + f * (maxCameraZoom - 1.0f)
+        refreshRepeatingPreview()
+        return cameraZoomFactor
+    }
+
+    fun setExposurePercent(pct: Int) {
+        exposurePercent = pct.coerceIn(50, 160)
+        refreshRepeatingPreview()
+    }
+
     fun setFrozen(freeze: Boolean) {
         isFrozen = freeze
         val session = captureSession ?: return
         val builder = previewBuilder ?: return
         try {
-            if (freeze) {
-                session.stopRepeating()
-            } else {
-                session.setRepeatingRequest(builder.build(), null, bgHandler)
-            }
+            if (freeze) session.stopRepeating()
+            else session.setRepeatingRequest(builder.build(), null, bgHandler)
         } catch (_: Exception) {}
     }
 
@@ -340,13 +512,14 @@ class MicroscopeCameraController(
     }
 
     fun onDisplayConfigurationChanged() {
-        mainHandler.post {
-            configureTransform(textureView.width, textureView.height)
-        }
+        // Panggil segera + sekali lagi setelah animasi rotasi layar Android selesai
+        mainHandler.post { configureTransform(textureView.width, textureView.height) }
+        mainHandler.postDelayed({ configureTransform(textureView.width, textureView.height) }, 140L)
     }
 
     @Suppress("DEPRECATION")
     private fun getDisplayRotation(): Int {
+        displayManager.getDisplay(Display.DEFAULT_DISPLAY)?.rotation?.let { return it }
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             context.display?.rotation ?: Surface.ROTATION_0
         } else {
@@ -356,18 +529,13 @@ class MicroscopeCameraController(
     }
 
     /**
-     * Atur Matrix TextureView agar kamera 100% full-screen (center-crop),
-     * otomatis menyesuaikan rotasi HP (Portrait/Landscape) + Putar 90° + Mirror.
+     * Rumus Center-Crop 1:1 bebas gepeng/wide pada SEMUA rasio layar (16:9, 18:9, 20:9, 21:9),
+     * baik saat Portrait maupun saat dimiringkan ke Landscape!
      */
     fun configureTransform(viewWidth: Int, viewHeight: Int) {
         if (viewWidth <= 0 || viewHeight <= 0) return
-        val rotation = getDisplayRotation()
-        val matrix = Matrix()
-        val viewRect = RectF(0f, 0f, viewWidth.toFloat(), viewHeight.toFloat())
-        val bufferRect = RectF(0f, 0f, previewSize.height.toFloat(), previewSize.width.toFloat())
-        val centerX = viewRect.centerX()
-        val centerY = viewRect.centerY()
 
+        val rotation = getDisplayRotation()
         val displayDeg = when (rotation) {
             Surface.ROTATION_90 -> 90
             Surface.ROTATION_180 -> 180
@@ -375,48 +543,44 @@ class MicroscopeCameraController(
             else -> 0
         }
 
-        if (rotation == Surface.ROTATION_90 || rotation == Surface.ROTATION_270) {
-            bufferRect.offset(centerX - bufferRect.centerX(), centerY - bufferRect.centerY())
-            matrix.setRectToRect(viewRect, bufferRect, Matrix.ScaleToFit.FILL)
-            val scale = maxOf(
-                viewHeight.toFloat() / previewSize.height,
-                viewWidth.toFloat() / previewSize.width
-            )
-            matrix.postScale(scale, scale, centerX, centerY)
-            matrix.postRotate((90 * (rotation - 2)).toFloat(), centerX, centerY)
-        } else {
-            // Center-crop penuh pada mode Portrait / 180
-            val previewRatio = previewSize.height.toFloat() / previewSize.width.toFloat()
-            val viewRatio = viewWidth.toFloat() / viewHeight.toFloat()
-            val scaleX: Float
-            val scaleY: Float
-            if (viewRatio > previewRatio) {
-                scaleX = 1f
-                scaleY = viewRatio / previewRatio
-            } else {
-                scaleX = previewRatio / viewRatio
-                scaleY = 1f
-            }
-            matrix.setScale(scaleX, scaleY, centerX, centerY)
-            if (displayDeg == 180) {
-                matrix.postRotate(180f, centerX, centerY)
-            }
-        }
+        // Ukuran alami frame kamera dalam orientasi Portrait dasar TextureView (sensorOrientation 90/270)
+        val swappedSensor = (sensorOrientation == 90 || sensorOrientation == 270)
+        val baseW = if (swappedSensor) previewSize.height.toFloat() else previewSize.width.toFloat()
+        val baseH = if (swappedSensor) previewSize.width.toFloat() else previewSize.height.toFloat()
 
-        if (userRotationDeg != 0) {
-            matrix.postRotate(userRotationDeg.toFloat(), centerX, centerY)
+        val cx = viewWidth / 2f
+        val cy = viewHeight / 2f
+
+        // Total rotasi yang diterapkan di atas buffer dasar: koreksi layar (-displayDeg) + putar manual user
+        val totalRot = ((-displayDeg + userRotationDeg) % 360 + 360) % 360
+        val rotSwapsAxes = (totalRot == 90 || totalRot == 270)
+
+        val rotatedImgW = if (rotSwapsAxes) baseH else baseW
+        val rotatedImgH = if (rotSwapsAxes) baseW else baseH
+
+        // Skala seragam (uniform scale) agar memenuhi seluruh layar tanpa distorsi (Center-Crop 1:1)
+        val uniformFillScale = maxOf(
+            viewWidth.toFloat() / rotatedImgW,
+            viewHeight.toFloat() / rotatedImgH
+        )
+
+        val matrix = Matrix()
+        // 1. Batalkan tarikan non-proporsional bawaan TextureView kembali ke ukuran piksel 1:1
+        matrix.setScale(baseW / viewWidth.toFloat(), baseH / viewHeight.toFloat(), cx, cy)
+        // 2. Putar sesuai arah miring HP + putar manual user
+        if (totalRot != 0) {
+            matrix.postRotate(totalRot.toFloat(), cx, cy)
         }
+        // 3. Perbesar proporsional 1:1 sampai menutup penuh layar
+        matrix.postScale(uniformFillScale, uniformFillScale, cx, cy)
+        // 4. Mirror horizontal bila diaktifkan
         if (mirrorHorizontal) {
-            matrix.postScale(-1f, 1f, centerX, centerY)
+            matrix.postScale(-1f, 1f, cx, cy)
         }
 
         textureView.setTransform(matrix)
     }
 
-    /**
-     * Ambil foto sesuai tampilan layar (TextureView.bitmap sudah termasuk Putar 90° & Mirror)
-     * lalu simpan langsung ke Galeri DCIM/MikroskopCam.
-     */
     fun capturePhoto(callback: (Boolean) -> Unit) {
         val raw = textureView.bitmap
         if (raw == null) {
@@ -430,9 +594,6 @@ class MicroscopeCameraController(
         }
     }
 
-    /**
-     * Mulai rekam video MP4 (H.264, tanpa suara blower) langsung ke Galeri DCIM/MikroskopCam.
-     */
     @Suppress("DEPRECATION")
     fun startRecording(callback: (Boolean) -> Unit) {
         val camera = cameraDevice
@@ -481,12 +642,13 @@ class MicroscopeCameraController(
             closeSessionOnly()
             texture.setDefaultBufferSize(previewSize.width, previewSize.height)
             val previewSurface = Surface(texture)
+            previewSurfaceRef = previewSurface
             val recorderSurface = recorder.surface
 
             val builder = camera.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
                 addTarget(previewSurface)
                 addTarget(recorderSurface)
-                applyManualFocusAndExposure(this)
+                applyRequestSettings(this)
             }
             previewBuilder = builder
 
@@ -499,7 +661,10 @@ class MicroscopeCameraController(
                             session.setRepeatingRequest(builder.build(), null, bgHandler)
                             recorder.start()
                             isRecording = true
-                            mainHandler.post { callback(true) }
+                            mainHandler.post {
+                                configureTransform(textureView.width, textureView.height)
+                                callback(true)
+                            }
                         } catch (_: Exception) {
                             cleanupFailedRecording()
                             mainHandler.post { callback(false) }
@@ -536,7 +701,6 @@ class MicroscopeCameraController(
         GallerySaver.finalizeVideoTarget(context, currentVideoTarget, keepFile = savedOk)
         currentVideoTarget = null
 
-        // Kembalikan sesi preview normal (+ ImageReader untuk Autofokus)
         startPreviewSession()
         return savedOk
     }
@@ -554,6 +718,8 @@ class MicroscopeCameraController(
     private fun closeSessionOnly() {
         try { captureSession?.close() } catch (_: Exception) {}
         captureSession = null
+        try { previewSurfaceRef?.release() } catch (_: Exception) {}
+        previewSurfaceRef = null
     }
 
     private fun closeCamera() {

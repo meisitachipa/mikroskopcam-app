@@ -114,6 +114,9 @@ class MainActivity : AppCompatActivity() {
             binding.usbStatusDot.setBackgroundResource(
                 if (telemetry.connected) R.drawable.bg_dot_online else R.drawable.bg_dot_offline
             )
+            if (::cameraController.isInitialized) {
+                cameraController.setUsbHandycamMode(telemetry.connected)
+            }
             updateHudBar()
         }
 
@@ -300,8 +303,16 @@ class MainActivity : AppCompatActivity() {
                                 val sens = 0.25f + (speedFocus / 100f) * 0.55f
                                 val steps = (stepDx * sens).roundToInt()
                                 if (steps != 0) {
-                                    usbController.sendFocus(steps)
-                                    showCenterToast(if (steps > 0) "FOKUS +" else "FOKUS −")
+                                    if (usbController.isConnected()) {
+                                        usbController.sendFocus(steps)
+                                        showCenterToast(if (steps > 0) "FOKUS +" else "FOKUS −")
+                                    } else {
+                                        val deltaFrac = (stepDx / binding.cameraPreview.width.coerceAtLeast(300)) * 1.4f
+                                        if (cameraController.adjustPhoneManualFocus(deltaFrac)) {
+                                            val pct = (cameraController.phoneFocusFraction * 100f).roundToInt()
+                                            showCenterToast("FOKUS HP $pct%")
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -319,21 +330,12 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun triggerTapToFocus(x: Float, y: Float) {
-        if (cameraController.isRecording) {
-            showCenterToast("AF MATI SAAT REKAM")
-            return
-        }
         if (cameraController.isFrozen) return
-        if (!usbController.isConnected()) {
-            usbController.scanAndConnect()
-            showCenterToast("USB BELUM TERHUBUNG")
-            return
-        }
 
         val viewW = binding.cameraPreview.width.coerceAtLeast(1)
         val viewH = binding.cameraPreview.height.coerceAtLeast(1)
-        val nx = (x / viewW).coerceIn(0.15f, 0.85f)
-        val ny = (y / viewH).coerceIn(0.15f, 0.85f)
+        val nx = (x / viewW).coerceIn(0.12f, 0.88f)
+        val ny = (y / viewH).coerceIn(0.12f, 0.88f)
 
         // Tampilkan kotak reticle AF di titik ketukan
         binding.focusReticleIcon.setImageResource(R.drawable.ic_focus_reticle)
@@ -346,7 +348,23 @@ class MainActivity : AppCompatActivity() {
         }
         mainHandler.removeCallbacks(focusHideRunnable)
 
-        autofocus.start(nx, ny)
+        if (usbController.isConnected()) {
+            if (cameraController.isRecording) {
+                binding.focusReticleContainer.visibility = View.GONE
+                showCenterToast("AF USB MATI SAAT REKAM")
+                return
+            }
+            autofocus.start(nx, ny)
+        } else {
+            // Tanpa USB Arduino -> jalankan One-Shot Tap-to-Focus asli kamera HP lalu kunci!
+            cameraController.triggerPhoneTapToFocus(nx, ny) {
+                binding.focusReticleIcon.setImageResource(R.drawable.ic_focus_reticle_locked)
+                binding.focusReticleLabel.text = "OK"
+                binding.focusReticleLabel.setTextColor(Color.parseColor("#86EFAC"))
+                mainHandler.removeCallbacks(focusHideRunnable)
+                mainHandler.postDelayed(focusHideRunnable, 950L)
+            }
+        }
     }
 
     // ==================== PANEL KIRI: 2 BAR VOLUME ZOOM (USB & HP) ====================
@@ -414,13 +432,23 @@ class MainActivity : AppCompatActivity() {
         }
         binding.btnFocusPlus.setOnClickListener {
             autofocus.cancel()
-            usbController.sendFocus(10)
-            showCenterToast("FOKUS +")
+            if (usbController.isConnected()) {
+                usbController.sendFocus(10)
+                showCenterToast("FOKUS +")
+            } else if (cameraController.adjustPhoneManualFocus(0.06f)) {
+                val pct = (cameraController.phoneFocusFraction * 100f).roundToInt()
+                showCenterToast("FOKUS HP $pct%")
+            }
         }
         binding.btnFocusMin.setOnClickListener {
             autofocus.cancel()
-            usbController.sendFocus(-10)
-            showCenterToast("FOKUS −")
+            if (usbController.isConnected()) {
+                usbController.sendFocus(-10)
+                showCenterToast("FOKUS −")
+            } else if (cameraController.adjustPhoneManualFocus(-0.06f)) {
+                val pct = (cameraController.phoneFocusFraction * 100f).roundToInt()
+                showCenterToast("FOKUS HP $pct%")
+            }
         }
 
         binding.btnAfNow.setOnClickListener {
