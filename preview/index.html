@@ -1,0 +1,1076 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Preview UI — Mikroskop Pro</title>
+  <style>
+    :root {
+      --accent: #38bdf8;
+      --accent-glow: rgba(56, 189, 248, 0.25);
+      --green: #4ade80;
+      --danger: #f43f5e;
+      --glass: rgba(10, 14, 23, 0.80);
+      --tile: rgba(255, 255, 255, 0.055);
+      --tile-border: rgba(255, 255, 255, 0.10);
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+    }
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+      -webkit-tap-highlight-color: transparent;
+      user-select: none;
+    }
+    html, body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: #000;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      color: var(--text);
+      touch-action: none;
+    }
+
+    /* Fullscreen Camera Stage */
+    #stage {
+      position: fixed;
+      inset: 0;
+      overflow: hidden;
+      background: #050a08;
+    }
+    #pcbCanvas, #realCam {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      transform-origin: center center;
+      will-change: transform, filter;
+    }
+    #realCam { display: none; }
+
+    /* Crosshair overlay */
+    #crosshair {
+      position: fixed;
+      inset: 0;
+      pointer-events: none;
+      display: none;
+    }
+    #crosshair.show { display: block; }
+    #crosshair::before, #crosshair::after {
+      content: "";
+      position: absolute;
+      background: rgba(250, 204, 21, 0.5);
+    }
+    #crosshair::before { left: 50%; top: 0; bottom: 0; width: 1px; }
+    #crosshair::after { top: 50%; left: 0; right: 0; height: 1px; }
+    #crosshair .ring {
+      position: absolute;
+      left: 50%; top: 50%;
+      width: 60px; height: 60px;
+      margin: -30px 0 0 -30px;
+      border: 1.5px solid rgba(250, 204, 21, 0.65);
+      border-radius: 50%;
+    }
+
+    /* ==================== TOP HUD BAR (FULL TRANSPARAN — TEKS SAJA) ==================== */
+    #hudBar {
+      position: fixed;
+      top: 8px;
+      left: 10px;
+      right: 10px;
+      z-index: 20;
+      pointer-events: none;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 3px 10px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.25px;
+      color: #f8fafc;
+      text-shadow:
+        -1px -1px 2px rgba(0, 0, 0, 0.95),
+         1px -1px 2px rgba(0, 0, 0, 0.95),
+        -1px  1px 2px rgba(0, 0, 0, 0.95),
+         1px  1px 2px rgba(0, 0, 0, 0.95),
+         0px  0px 5px rgba(0, 0, 0, 0.95);
+      transition: opacity 0.2s ease;
+    }
+    #hudBar.hidden { opacity: 0; }
+    .hud-ok { color: #4ade80; }
+    .hud-run { color: #38bdf8; }
+    .hud-sep { opacity: 0.4; }
+
+    /* Temporary Gesture Indicator */
+    #gestureToast {
+      position: fixed;
+      top: 50%;
+      left: 50%;
+      transform: translate(-50%, -50%);
+      z-index: 25;
+      pointer-events: none;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 15px;
+      font-weight: 800;
+      letter-spacing: 0.6px;
+      color: #fff;
+      text-shadow: 0 0 10px rgba(0,0,0,0.95), 0 2px 4px rgba(0,0,0,0.95);
+      opacity: 0;
+      transition: opacity 0.2s ease;
+    }
+    #gestureToast.show { opacity: 1; }
+
+    /* Tap-to-Focus Reticle (Pro corner brackets) */
+    #focusBox {
+      position: fixed;
+      width: 66px;
+      height: 66px;
+      margin: -33px 0 0 -33px;
+      z-index: 22;
+      pointer-events: none;
+      opacity: 0;
+      transform: scale(1.22);
+      transition: opacity 0.18s ease, transform 0.18s ease;
+    }
+    #focusBox svg { width: 100%; height: 100%; stroke: #38bdf8; filter: drop-shadow(0 0 4px rgba(0,0,0,0.9)); }
+    #focusBox.searching { opacity: 1; transform: scale(1); }
+    #focusBox.locked { opacity: 1; transform: scale(0.92); }
+    #focusBox.locked svg { stroke: #4ade80; }
+    #focusBox .af-label {
+      position: absolute;
+      bottom: -18px;
+      left: 50%;
+      transform: translateX(-50%);
+      font-size: 9.5px;
+      font-weight: 800;
+      letter-spacing: 0.8px;
+      white-space: nowrap;
+      font-family: ui-monospace, monospace;
+      text-shadow: 0 1px 4px #000, 0 0 6px #000;
+    }
+
+    /* Subtle text-only status indicators when active */
+    #statusBadges {
+      position: fixed;
+      bottom: 10px;
+      left: 12px;
+      z-index: 20;
+      display: flex;
+      gap: 10px;
+      pointer-events: none;
+      font-size: 10.5px;
+      font-weight: 800;
+      letter-spacing: 0.6px;
+      font-family: ui-monospace, monospace;
+      text-shadow: 0 1px 4px #000, 0 0 6px #000;
+    }
+    .badge-txt { display: none; }
+    .badge-txt.show { display: inline-block; }
+
+    /* ==================== SLEEK SIDE HANDLE TAB ==================== */
+    #sideTab {
+      position: fixed;
+      top: 50%;
+      right: 0;
+      transform: translateY(-50%);
+      z-index: 34;
+      width: 20px;
+      height: 64px;
+      border-radius: 12px 0 0 12px;
+      border: 1px solid rgba(255, 255, 255, 0.16);
+      border-right: none;
+      background: rgba(10, 14, 23, 0.48);
+      color: rgba(255, 255, 255, 0.85);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      backdrop-filter: blur(8px);
+      transition: opacity 0.2s ease, background 0.15s ease;
+    }
+    #sideTab:active { background: rgba(56, 189, 248, 0.35); }
+    #sideTab.hide { opacity: 0; pointer-events: none; }
+
+    /* ==================== PRO INSTRUMENT SIDEBAR ==================== */
+    #sidebarBackdrop {
+      position: fixed;
+      inset: 0;
+      z-index: 38;
+      background: rgba(0, 0, 0, 0.22);
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 0.22s ease;
+    }
+    #sidebarBackdrop.open {
+      opacity: 1;
+      pointer-events: auto;
+    }
+
+    #sidebar {
+      position: fixed;
+      top: 10px;
+      right: 10px;
+      bottom: 10px;
+      width: min(236px, 72vw);
+      z-index: 40;
+      background: var(--glass);
+      backdrop-filter: blur(18px);
+      -webkit-backdrop-filter: blur(18px);
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      border-radius: 18px;
+      box-shadow: 0 12px 40px rgba(0, 0, 0, 0.65);
+      transform: translateX(calc(100% + 20px));
+      transition: transform 0.24s cubic-bezier(0.22, 1, 0.36, 1);
+      display: flex;
+      flex-direction: column;
+      overflow-y: auto;
+      touch-action: pan-y;
+      -webkit-overflow-scrolling: touch;
+      padding: 12px;
+      gap: 11px;
+    }
+    #sidebar.open { transform: translateX(0); }
+
+    /* Sidebar Top Row */
+    .sb-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding-bottom: 6px;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+    }
+    .sb-brand {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      font-size: 11.5px;
+      font-weight: 800;
+      letter-spacing: 1px;
+      color: #e2e8f0;
+    }
+    .sb-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--green);
+      box-shadow: 0 0 8px var(--green);
+    }
+    .icon-close {
+      width: 28px;
+      height: 28px;
+      border-radius: 8px;
+      border: 1px solid var(--tile-border);
+      background: var(--tile);
+      color: var(--muted);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+    }
+
+    /* Fine Step Control Bar (Zoom / Focus / AF) */
+    .step-group {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .step-row {
+      display: grid;
+      grid-template-columns: 38px 1fr 38px;
+      align-items: center;
+      background: var(--tile);
+      border: 1px solid var(--tile-border);
+      border-radius: 11px;
+      overflow: hidden;
+      height: 36px;
+    }
+    .step-btn {
+      height: 100%;
+      border: none;
+      background: transparent;
+      color: #f8fafc;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+    }
+    .step-btn:active { background: rgba(56, 189, 248, 0.25); }
+    .step-mid {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.4px;
+      color: var(--muted);
+      border-left: 1px solid rgba(255, 255, 255, 0.06);
+      border-right: 1px solid rgba(255, 255, 255, 0.06);
+      height: 100%;
+    }
+    .af-btn {
+      height: 36px;
+      border-radius: 11px;
+      border: 1px solid rgba(56, 189, 248, 0.45);
+      background: rgba(56, 189, 248, 0.14);
+      color: #7dd3fc;
+      font-size: 11.5px;
+      font-weight: 800;
+      letter-spacing: 1px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 7px;
+      cursor: pointer;
+    }
+    .af-btn:active { background: rgba(56, 189, 248, 0.32); }
+
+    /* Dedicated Photo + Video Capture Row */
+    .cap-row {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 6px;
+    }
+    .cap-btn {
+      height: 38px;
+      border-radius: 11px;
+      border: 1px solid var(--tile-border);
+      background: var(--tile);
+      color: #f1f5f9;
+      font-size: 11px;
+      font-weight: 800;
+      letter-spacing: 0.4px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }
+    .cap-btn:active { transform: scale(0.96); }
+    .cap-btn.rec-on {
+      background: rgba(244, 63, 94, 0.28);
+      border-color: rgba(244, 63, 94, 0.8);
+      color: #fecdd3;
+      box-shadow: 0 0 12px rgba(244, 63, 94, 0.35);
+    }
+    @keyframes blinkRec {
+      0%, 100% { opacity: 1; }
+      50% { opacity: 0.25; }
+    }
+    .rec-dot {
+      display: inline-block;
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: #f43f5e;
+      animation: blinkRec 1s infinite;
+      margin-right: 4px;
+      vertical-align: middle;
+    }
+    .bottom-row {
+      display: grid;
+      grid-template-columns: 1fr 2fr;
+      gap: 6px;
+    }
+    .tile.wide {
+      flex-direction: row;
+      height: 42px;
+      gap: 6px;
+    }
+
+    /* Compact Sliders */
+    .sliders {
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+      padding: 9px 10px;
+      background: var(--tile);
+      border: 1px solid var(--tile-border);
+      border-radius: 12px;
+    }
+    .sl-item {
+      display: grid;
+      grid-template-columns: 20px 1fr 34px;
+      align-items: center;
+      gap: 7px;
+    }
+    .sl-ico {
+      color: var(--muted);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .sl-val {
+      font-family: ui-monospace, monospace;
+      font-size: 10px;
+      font-weight: 700;
+      color: #cbd5e1;
+      text-align: right;
+    }
+    input[type="range"] {
+      -webkit-appearance: none;
+      appearance: none;
+      width: 100%;
+      height: 4px;
+      border-radius: 99px;
+      background: rgba(255, 255, 255, 0.16);
+      outline: none;
+    }
+    input[type="range"]::-webkit-slider-thumb {
+      -webkit-appearance: none;
+      appearance: none;
+      width: 14px;
+      height: 14px;
+      border-radius: 50%;
+      background: var(--accent);
+      box-shadow: 0 0 8px rgba(56, 189, 248, 0.65);
+      cursor: pointer;
+    }
+
+    /* Segmented Pill Controls */
+    .seg-bar {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 4px;
+      padding: 3px;
+      background: rgba(0, 0, 0, 0.35);
+      border: 1px solid var(--tile-border);
+      border-radius: 10px;
+    }
+    .seg-btn {
+      height: 28px;
+      border: none;
+      border-radius: 7px;
+      background: transparent;
+      color: var(--muted);
+      font-size: 10.5px;
+      font-weight: 700;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 4px;
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }
+    .seg-btn.active {
+      background: rgba(56, 189, 248, 0.22);
+      color: #e0f2fe;
+      box-shadow: inset 0 0 0 1px rgba(56, 189, 248, 0.45);
+    }
+
+    /* 3x3 Pro Icon Tile Grid */
+    .tile-grid {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 6px;
+    }
+    .tile {
+      height: 54px;
+      border-radius: 12px;
+      border: 1px solid var(--tile-border);
+      background: var(--tile);
+      color: #cbd5e1;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 4px;
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }
+    .tile span {
+      font-size: 9.5px;
+      font-weight: 700;
+      letter-spacing: 0.2px;
+    }
+    .tile:active { transform: scale(0.95); }
+    .tile.active {
+      background: var(--accent-glow);
+      border-color: rgba(56, 189, 248, 0.6);
+      color: #e0f2fe;
+    }
+    .tile.warn-active {
+      background: rgba(250, 204, 21, 0.18);
+      border-color: rgba(250, 204, 21, 0.55);
+      color: #fef08a;
+    }
+    .tile.danger {
+      background: rgba(244, 63, 94, 0.14);
+      border-color: rgba(244, 63, 94, 0.45);
+      color: #fda4af;
+    }
+    .tile.danger:active { background: rgba(244, 63, 94, 0.35); }
+
+    svg.ico {
+      width: 17px;
+      height: 17px;
+      fill: none;
+      stroke: currentColor;
+      stroke-width: 1.9;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+      flex-shrink: 0;
+    }
+    svg.ico-sm { width: 14px; height: 14px; }
+  </style>
+</head>
+<body>
+  <!-- Fullscreen Live Camera -->
+  <div id="stage">
+    <video id="realCam" autoplay playsinline muted></video>
+    <canvas id="pcbCanvas"></canvas>
+  </div>
+
+  <!-- Optional Crosshair -->
+  <div id="crosshair"><div class="ring"></div></div>
+
+  <!-- Top HUD Bar (FULL TRANSPARAN — TEKS SAJA) -->
+  <div id="hudBar">
+    <span class="hud-ok">USB:OK</span>
+    <span class="hud-sep">│</span>
+    <span><span id="hudVolt">4.28V</span> <span id="hudState" class="hud-ok">IDLE</span></span>
+    <span class="hud-sep">│</span>
+    <span>HP <span id="hudHpV">3.96V</span> <span id="hudHpMa">-285mA</span> <span id="hudHpTemp">35°C</span> <span id="hudHpPct">82%</span></span>
+    <span class="hud-sep">│</span>
+    <span>Z:<span id="hudZ">1.0x</span> F:<span id="hudF">0</span></span>
+  </div>
+
+  <!-- Floating Temporary Gesture Text -->
+  <div id="gestureToast"></div>
+
+  <!-- Pro Corner-Bracket Tap-to-Focus Reticle -->
+  <div id="focusBox">
+    <svg viewBox="0 0 64 64" fill="none" stroke-width="2.6" stroke-linecap="round">
+      <path d="M18 4H8a4 4 0 0 0-4 4v10M46 4h10a4 4 0 0 1 4 4v10M4 46v10a4 4 0 0 0 4 4h10M60 46v10a4 4 0 0 1-4 4H46"/>
+      <circle cx="32" cy="32" r="2.2" fill="currentColor"/>
+    </svg>
+    <span class="af-label" id="afLabel">AF</span>
+  </div>
+
+  <!-- Active State Badges (text only) -->
+  <div id="statusBadges">
+    <span id="badgeRec" class="badge-txt" style="color:#fb7185;"><span class="rec-dot"></span><span id="recTime">REC 00:00</span></span>
+    <span id="badgeLock" class="badge-txt" style="color:#fde047;">LOCK</span>
+    <span id="badgeFreeze" class="badge-txt" style="color:#38bdf8;">FREEZE</span>
+  </div>
+
+  <!-- Single Sleek Side Pull-Tab -->
+  <button id="sideTab" aria-label="Panel">
+    <svg class="ico ico-sm" viewBox="0 0 24 24"><path d="M15 18l-6-6 6-6"/></svg>
+  </button>
+
+  <!-- Sidebar Backdrop & Compact Pro Panel -->
+  <div id="sidebarBackdrop"></div>
+  <aside id="sidebar">
+    <!-- Top Header -->
+    <div class="sb-top">
+      <div class="sb-brand"><span class="sb-dot"></span><span>KONTROL</span></div>
+      <button class="icon-close" id="btnCloseSb" aria-label="Tutup">
+        <svg class="ico ico-sm" viewBox="0 0 24 24"><path d="M18 6L6 18M6 6l12 12"/></svg>
+      </button>
+    </div>
+
+    <!-- Fine Step Zoom / Focus + AF -->
+    <div class="step-group">
+      <div class="step-row">
+        <button class="step-btn" id="btnZoomOut" aria-label="Zoom Out">
+          <svg class="ico ico-sm" viewBox="0 0 24 24"><path d="M5 12h14"/></svg>
+        </button>
+        <div class="step-mid">
+          <svg class="ico ico-sm" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.35-4.35"/></svg>
+          <span>ZOOM</span>
+        </div>
+        <button class="step-btn" id="btnZoomIn" aria-label="Zoom In">
+          <svg class="ico ico-sm" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
+        </button>
+      </div>
+
+      <div class="step-row">
+        <button class="step-btn" id="btnFokusMin" aria-label="Fokus -">
+          <svg class="ico ico-sm" viewBox="0 0 24 24"><path d="M5 12h14"/></svg>
+        </button>
+        <div class="step-mid">
+          <svg class="ico ico-sm" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 2v4M12 18v4M2 12h4M18 12h4"/></svg>
+          <span>FOKUS</span>
+        </div>
+        <button class="step-btn" id="btnFokusPlus" aria-label="Fokus +">
+          <svg class="ico ico-sm" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
+        </button>
+      </div>
+
+      <button class="af-btn" id="btnAfNow">
+        <svg class="ico ico-sm" viewBox="0 0 24 24"><path d="M4 8V5a1 1 0 0 1 1-1h3M20 8V5a1 1 0 0 0-1-1h-3M4 16v3a1 1 0 0 0 1 1h3M20 16v3a1 1 0 0 1-1 1h-3"/><circle cx="12" cy="12" r="2.5"/></svg>
+        <span>AUTO FOKUS</span>
+      </button>
+
+      <!-- Photo & Video Capture Row -->
+      <div class="cap-row">
+        <button class="cap-btn" id="btnSnap">
+          <svg class="ico ico-sm" viewBox="0 0 24 24"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg>
+          <span>FOTO</span>
+        </button>
+        <button class="cap-btn" id="btnRec">
+          <svg class="ico ico-sm" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="3.5" fill="#f43f5e" stroke="none"/></svg>
+          <span id="recBtnTxt">REKAM</span>
+        </button>
+      </div>
+    </div>
+
+    <!-- Compact Icon Sliders (Speed Zoom, Speed Focus, Exposure) -->
+    <div class="sliders">
+      <div class="sl-item" title="Kecepatan Zoom">
+        <span class="sl-ico">
+          <svg class="ico ico-sm" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6"/><path d="M20 20l-3.5-3.5M11 8v6M8 11h6"/></svg>
+        </span>
+        <input type="range" id="spdZ" min="1" max="100" value="55" />
+        <span class="sl-val" id="valSpdZ">55%</span>
+      </div>
+
+      <div class="sl-item" title="Kecepatan Fokus">
+        <span class="sl-ico">
+          <svg class="ico ico-sm" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 3v3M12 18v3M3 12h3M18 12h3"/></svg>
+        </span>
+        <input type="range" id="spdF" min="1" max="100" value="45" />
+        <span class="sl-val" id="valSpdF">45%</span>
+      </div>
+
+      <div class="sl-item" title="Kecerahan / Exposure">
+        <span class="sl-ico">
+          <svg class="ico ico-sm" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"/></svg>
+        </span>
+        <input type="range" id="expSlider" min="50" max="160" value="100" />
+        <span class="sl-val" id="valExp">100%</span>
+      </div>
+    </div>
+
+    <!-- Segmented: Drive Mode -->
+    <div class="seg-bar">
+      <button class="seg-btn" data-mode="0">Hemat</button>
+      <button class="seg-btn active" data-mode="1">Halus</button>
+      <button class="seg-btn" data-mode="2">Kuat</button>
+    </div>
+
+    <!-- Segmented: Screen Orientation -->
+    <div class="seg-bar">
+      <button class="seg-btn active" data-orient="auto">
+        <svg class="ico ico-sm" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
+        <span>Auto</span>
+      </button>
+      <button class="seg-btn" data-orient="portrait">
+        <svg class="ico ico-sm" viewBox="0 0 24 24"><rect x="6" y="3" width="12" height="18" rx="2"/></svg>
+        <span>P</span>
+      </button>
+      <button class="seg-btn" data-orient="landscape">
+        <svg class="ico ico-sm" viewBox="0 0 24 24"><rect x="3" y="6" width="18" height="12" rx="2"/></svg>
+        <span>L</span>
+      </button>
+    </div>
+
+    <!-- 3x2 Pro Icon Tile Grid -->
+    <div class="tile-grid">
+      <button class="tile" id="btnLock">
+        <svg class="ico" viewBox="0 0 24 24"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>
+        <span>Kunci</span>
+      </button>
+
+      <button class="tile" id="btnFreeze">
+        <svg class="ico" viewBox="0 0 24 24"><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></svg>
+        <span>Freeze</span>
+      </button>
+
+      <button class="tile" id="btnRot">
+        <svg class="ico" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-3-6.7L21 8"/><path d="M21 3v5h-5"/></svg>
+        <span>Putar</span>
+      </button>
+
+      <button class="tile" id="btnFlip">
+        <svg class="ico" viewBox="0 0 24 24"><path d="M12 3v18M8 7l-5 5 5 5V7zM16 7l5 5-5 5V7z"/></svg>
+        <span>Mirror</span>
+      </button>
+
+      <button class="tile" id="btnCross">
+        <svg class="ico" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><path d="M12 2v4M12 18v4M2 12h4M18 12h4"/></svg>
+        <span>Grid</span>
+      </button>
+
+      <button class="tile active" id="btnHud">
+        <svg class="ico" viewBox="0 0 24 24"><path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7-11-7-11-7z"/><circle cx="12" cy="12" r="3"/></svg>
+        <span>HUD</span>
+      </button>
+    </div>
+
+    <!-- Bottom Row: Invert + Emergency Stop -->
+    <div class="bottom-row">
+      <button class="tile wide" id="btnInv">
+        <svg class="ico ico-sm" viewBox="0 0 24 24"><path d="M7 16V4M7 4L3 8M7 4l4 4M17 8v12M17 20l4-4M17 20l-4-4"/></svg>
+        <span>Balik</span>
+      </button>
+      <button class="tile wide danger" id="btnStop">
+        <svg class="ico ico-sm" viewBox="0 0 24 24"><polygon points="7.86 2 16.14 2 22 7.86 22 16.14 16.14 22 7.86 22 2 16.14 2 7.86 7.86 2"/><rect x="9" y="9" width="6" height="6" fill="currentColor" stroke="none"/></svg>
+        <span>STOP</span>
+      </button>
+    </div>
+  </aside>
+
+  <script>
+    const state = {
+      zoom: 1.0,
+      focusOffset: 0,
+      rotation: 0,
+      mirror: false,
+      exposure: 100,
+      locked: false,
+      frozen: false,
+      hudVisible: true,
+      crosshair: false,
+      speedZ: 55,
+      speedF: 45,
+      driveMode: 1,
+      invertDir: false,
+      afRunning: false
+    };
+
+    const canvas = document.getElementById('pcbCanvas');
+    const ctx = canvas.getContext('2d');
+    const videoEl = document.getElementById('realCam');
+    const stage = document.getElementById('stage');
+    let useRealCam = false;
+    let mediaStream = null;
+
+    async function startRealCamera() {
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) return;
+      try {
+        mediaStream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } },
+          audio: false
+        });
+        videoEl.srcObject = mediaStream;
+        await videoEl.play();
+        useRealCam = true;
+        videoEl.style.display = 'block';
+        canvas.style.display = 'none';
+        renderView();
+      } catch (_) {
+        useRealCam = false;
+        videoEl.style.display = 'none';
+        canvas.style.display = 'block';
+        renderView();
+      }
+    }
+
+    function drawFallbackPCB() {
+      const w = canvas.width = Math.max(window.innerWidth, 900);
+      const h = canvas.height = Math.max(window.innerHeight, 600);
+      ctx.fillStyle = '#0c2d1e';
+      ctx.fillRect(0, 0, w, h);
+      const cx = w / 2, cy = h / 2;
+      ctx.strokeStyle = '#1f7a4c';
+      ctx.lineWidth = 2;
+      for (let i = -7; i <= 7; i++) {
+        ctx.beginPath(); ctx.moveTo(cx - 72, cy + i * 9); ctx.lineTo(cx - 210, cy + i * 16); ctx.stroke();
+        ctx.beginPath(); ctx.moveTo(cx + 72, cy + i * 9); ctx.lineTo(cx + 210, cy + i * 16); ctx.stroke();
+      }
+      ctx.fillStyle = '#18181b'; ctx.strokeStyle = '#3f3f46'; ctx.lineWidth = 2;
+      ctx.fillRect(cx - 70, cy - 70, 140, 140); ctx.strokeRect(cx - 70, cy - 70, 140, 140);
+      ctx.fillStyle = '#e4e4e7';
+      for (let i = -6; i <= 6; i++) {
+        ctx.fillRect(cx - 77, cy + i * 9 - 2.5, 8, 5);
+        ctx.fillRect(cx + 69, cy + i * 9 - 2.5, 8, 5);
+      }
+      ctx.fillStyle = '#a1a1aa'; ctx.font = 'bold 14px monospace'; ctx.textAlign = 'center';
+      ctx.fillText('PM8150B', cx, cy + 4);
+    }
+
+    function renderView() {
+      if (state.frozen) return;
+      const blurPx = Math.min(10, Math.abs(state.focusOffset) * 0.25);
+      const scaleX = state.mirror ? -state.zoom : state.zoom;
+      const target = useRealCam ? videoEl : canvas;
+      target.style.transform = `scale(${scaleX}, ${state.zoom}) rotate(${state.rotation}deg)`;
+      target.style.filter = `blur(${blurPx.toFixed(2)}px) brightness(${state.exposure}%)`;
+      document.getElementById('hudZ').textContent = state.zoom.toFixed(1) + 'x';
+      document.getElementById('hudF').textContent = Math.round(state.focusOffset);
+    }
+
+    let idleTimer = null;
+    function setMotorActive(kind) {
+      const elSt = document.getElementById('hudState');
+      const elV = document.getElementById('hudVolt');
+      if (kind === 'IDLE') {
+        elSt.textContent = 'IDLE'; elSt.className = 'hud-ok'; elV.textContent = '4.28V';
+      } else {
+        elSt.textContent = kind; elSt.className = 'hud-run';
+        elV.textContent = (4.17 + Math.random() * 0.05).toFixed(2) + 'V';
+      }
+      clearTimeout(idleTimer);
+      if (kind !== 'IDLE') idleTimer = setTimeout(() => setMotorActive('IDLE'), 260);
+    }
+
+    setInterval(() => {
+      document.getElementById('hudHpMa').textContent = (-270 - Math.round(Math.random() * 30)) + 'mA';
+    }, 1500);
+
+    let toastTimer = null;
+    function showToast(text) {
+      const el = document.getElementById('gestureToast');
+      el.textContent = text;
+      el.classList.add('show');
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => el.classList.remove('show'), 850);
+    }
+
+    function runAutofocus(x, y) {
+      if (state.locked || state.frozen || state.afRunning) return;
+      state.afRunning = true;
+      const box = document.getElementById('focusBox');
+      const label = document.getElementById('afLabel');
+      box.style.left = x + 'px';
+      box.style.top = y + 'px';
+      box.className = 'searching';
+      label.textContent = 'AF';
+      label.style.color = '#7dd3fc';
+
+      const startOffset = state.focusOffset;
+      const steps = 14;
+      let i = 0;
+      const timer = setInterval(() => {
+        i++;
+        state.focusOffset = startOffset * (1 - i / steps);
+        setMotorActive('FOKUS');
+        renderView();
+        if (i >= steps) {
+          clearInterval(timer);
+          state.focusOffset = 0;
+          renderView();
+          state.afRunning = false;
+          box.className = 'locked';
+          label.textContent = 'OK';
+          label.style.color = '#86efac';
+          setMotorActive('IDLE');
+          setTimeout(() => { box.className = ''; }, 900);
+        }
+      }, 65);
+    }
+
+    // Touch Gestures
+    let activePointers = new Map();
+    let pinchStartDist = 0, pinchStartZoom = 1.0;
+    let dragStartX = 0, dragStartY = 0, dragStartFocus = 0;
+    let gestureMoved = false, wasPinching = false;
+
+    const getDist = (a, b) => Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY);
+
+    stage.addEventListener('pointerdown', e => {
+      stage.setPointerCapture(e.pointerId);
+      activePointers.set(e.pointerId, e);
+      if (state.locked) { showToast('LOCKED'); return; }
+      if (activePointers.size === 1) {
+        gestureMoved = false; wasPinching = false;
+        dragStartX = e.clientX; dragStartY = e.clientY;
+        dragStartFocus = state.focusOffset;
+      } else if (activePointers.size === 2) {
+        wasPinching = true; gestureMoved = true;
+        const pts = [...activePointers.values()];
+        pinchStartDist = getDist(pts[0], pts[1]);
+        pinchStartZoom = state.zoom;
+      }
+    });
+
+    stage.addEventListener('pointermove', e => {
+      if (!activePointers.has(e.pointerId)) return;
+      activePointers.set(e.pointerId, e);
+      if (state.locked || state.frozen) return;
+
+      if (activePointers.size === 2) {
+        const pts = [...activePointers.values()];
+        const dist = getDist(pts[0], pts[1]);
+        if (pinchStartDist > 0) {
+          const factor = dist / pinchStartDist;
+          state.zoom = Math.max(1.0, Math.min(8.0, pinchStartZoom * factor));
+          setMotorActive('ZOOM'); renderView();
+          showToast(`ZOOM ${state.zoom.toFixed(1)}x`);
+        }
+      } else if (activePointers.size === 1 && !wasPinching) {
+        const dx = e.clientX - dragStartX;
+        const dy = e.clientY - dragStartY;
+        if (Math.abs(dx) > 8 || Math.abs(dy) > 8) {
+          gestureMoved = true;
+          const dir = state.invertDir ? -1 : 1;
+          const sens = 0.08 + (state.speedF / 100) * 0.16;
+          state.focusOffset = Math.max(-35, Math.min(35, dragStartFocus + dx * sens * dir));
+          setMotorActive('FOKUS'); renderView();
+          showToast(`FOKUS ${Math.round(state.focusOffset)}`);
+        }
+      }
+    });
+
+    function onPointerEnd(e) {
+      const wasTap = activePointers.size === 1 && !gestureMoved && !wasPinching && !state.locked;
+      activePointers.delete(e.pointerId);
+      if (wasTap) runAutofocus(e.clientX, e.clientY);
+    }
+    stage.addEventListener('pointerup', onPointerEnd);
+    stage.addEventListener('pointercancel', onPointerEnd);
+
+    // Sidebar toggle
+    const sidebar = document.getElementById('sidebar');
+    const backdrop = document.getElementById('sidebarBackdrop');
+    const sideTab = document.getElementById('sideTab');
+    function toggleSidebar(open) {
+      sidebar.classList.toggle('open', open);
+      backdrop.classList.toggle('open', open);
+      sideTab.classList.toggle('hide', open);
+    }
+    sideTab.addEventListener('click', () => toggleSidebar(true));
+    document.getElementById('btnCloseSb').addEventListener('click', () => toggleSidebar(false));
+    backdrop.addEventListener('click', () => toggleSidebar(false));
+
+    // Sliders
+    document.getElementById('spdZ').addEventListener('input', e => {
+      state.speedZ = +e.target.value;
+      document.getElementById('valSpdZ').textContent = state.speedZ + '%';
+    });
+    document.getElementById('spdF').addEventListener('input', e => {
+      state.speedF = +e.target.value;
+      document.getElementById('valSpdF').textContent = state.speedF + '%';
+    });
+    document.getElementById('expSlider').addEventListener('input', e => {
+      state.exposure = +e.target.value;
+      document.getElementById('valExp').textContent = state.exposure + '%';
+      renderView();
+    });
+
+    // Mode & Orientation segmented pills
+    document.querySelectorAll('[data-mode]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        document.querySelectorAll('[data-mode]').forEach(b => b.classList.remove('active'));
+        btn.classList.add('active');
+        state.driveMode = +btn.dataset.mode;
+        showToast(['HEMAT', 'HALUS', 'KUAT'][state.driveMode]);
+      });
+    });
+
+    document.querySelectorAll('[data-orient]').forEach(btn => {
+      btn.addEventListener('click', async () => {
+        document.querySelectorAll('[data-orient]').forEach(b => b.classList.remove('active'));
+        btn.classList.add('active');
+        const m = btn.dataset.orient;
+        try {
+          if (m === 'auto') screen.orientation?.unlock?.();
+          else await screen.orientation?.lock?.(m);
+        } catch (_) {}
+        showToast(m.toUpperCase());
+      });
+    });
+
+    // Step buttons
+    document.getElementById('btnZoomIn').addEventListener('click', () => {
+      state.zoom = Math.min(8.0, state.zoom + 0.3);
+      setMotorActive('ZOOM'); renderView(); showToast(`ZOOM ${state.zoom.toFixed(1)}x`);
+    });
+    document.getElementById('btnZoomOut').addEventListener('click', () => {
+      state.zoom = Math.max(1.0, state.zoom - 0.3);
+      setMotorActive('ZOOM'); renderView(); showToast(`ZOOM ${state.zoom.toFixed(1)}x`);
+    });
+    document.getElementById('btnFokusPlus').addEventListener('click', () => {
+      state.focusOffset = Math.min(35, state.focusOffset + 2);
+      setMotorActive('FOKUS'); renderView(); showToast(`FOKUS ${Math.round(state.focusOffset)}`);
+    });
+    document.getElementById('btnFokusMin').addEventListener('click', () => {
+      state.focusOffset = Math.max(-35, state.focusOffset - 2);
+      setMotorActive('FOKUS'); renderView(); showToast(`FOKUS ${Math.round(state.focusOffset)}`);
+    });
+    document.getElementById('btnAfNow').addEventListener('click', () => {
+      toggleSidebar(false);
+      runAutofocus(window.innerWidth / 2, window.innerHeight / 2);
+    });
+
+    // Icon Tiles
+    document.getElementById('btnLock').addEventListener('click', e => {
+      state.locked = !state.locked;
+      e.currentTarget.classList.toggle('warn-active', state.locked);
+      document.getElementById('badgeLock').classList.toggle('show', state.locked);
+      showToast(state.locked ? 'LOCK' : 'UNLOCK');
+    });
+    document.getElementById('btnFreeze').addEventListener('click', e => {
+      state.frozen = !state.frozen;
+      if (useRealCam) { state.frozen ? videoEl.pause() : videoEl.play().catch(() => {}); }
+      e.currentTarget.classList.toggle('active', state.frozen);
+      document.getElementById('badgeFreeze').classList.toggle('show', state.frozen);
+      showToast(state.frozen ? 'FREEZE' : 'LIVE');
+    });
+    document.getElementById('btnSnap').addEventListener('click', () => {
+      toggleSidebar(false);
+      showToast('FOTO → GALERI');
+    });
+
+    // Video recording toggle (preview timer)
+    let recTimer = null, recSec = 0, isRecording = false;
+    const btnRec = document.getElementById('btnRec');
+    const recBtnTxt = document.getElementById('recBtnTxt');
+    const badgeRec = document.getElementById('badgeRec');
+    const recTime = document.getElementById('recTime');
+    btnRec.addEventListener('click', () => {
+      isRecording = !isRecording;
+      btnRec.classList.toggle('rec-on', isRecording);
+      badgeRec.classList.toggle('show', isRecording);
+      if (isRecording) {
+        recSec = 0;
+        recBtnTxt.textContent = 'STOP REC';
+        recTime.textContent = 'REC 00:00';
+        toggleSidebar(false);
+        showToast('● REKAM');
+        recTimer = setInterval(() => {
+          recSec++;
+          const mm = String(Math.floor(recSec / 60)).padStart(2, '0');
+          const ss = String(recSec % 60).padStart(2, '0');
+          recTime.textContent = `REC ${mm}:${ss}`;
+        }, 1000);
+      } else {
+        clearInterval(recTimer);
+        recBtnTxt.textContent = 'REKAM';
+        showToast('VIDEO → GALERI');
+      }
+    });
+    document.getElementById('btnRot').addEventListener('click', () => {
+      state.rotation = (state.rotation + 90) % 360;
+      renderView(); showToast(`${state.rotation}°`);
+    });
+    document.getElementById('btnFlip').addEventListener('click', e => {
+      state.mirror = !state.mirror;
+      e.currentTarget.classList.toggle('active', state.mirror);
+      renderView();
+    });
+    document.getElementById('btnCross').addEventListener('click', e => {
+      state.crosshair = !state.crosshair;
+      e.currentTarget.classList.toggle('active', state.crosshair);
+      document.getElementById('crosshair').classList.toggle('show', state.crosshair);
+    });
+    document.getElementById('btnHud').addEventListener('click', e => {
+      state.hudVisible = !state.hudVisible;
+      e.currentTarget.classList.toggle('active', state.hudVisible);
+      document.getElementById('hudBar').classList.toggle('hidden', !state.hudVisible);
+    });
+    document.getElementById('btnInv').addEventListener('click', e => {
+      state.invertDir = !state.invertDir;
+      e.currentTarget.classList.toggle('active', state.invertDir);
+      showToast(state.invertDir ? 'ARAH BALIK' : 'ARAH NORMAL');
+    });
+    document.getElementById('btnStop').addEventListener('click', () => {
+      state.afRunning = false;
+      setMotorActive('IDLE');
+      showToast('STOP (0 mA)');
+    });
+
+    window.addEventListener('resize', () => { drawFallbackPCB(); renderView(); });
+    drawFallbackPCB();
+    renderView();
+    startRealCamera();
+  </script>
+</body>
+</html>

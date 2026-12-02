@@ -1,0 +1,762 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0" />
+  <title>Skema Jalur Mikroskop Kamera — Arduino Nano V3 + 2x Mini L298N</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --panel: #1e293b;
+      --border: #334155;
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --red: #ef4444;
+      --blue: #38bdf8;
+      --green: #4ade80;
+      --orange: #fb923c;
+      --purple: #c084fc;
+      --yellow: #facc15;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+      padding: 12px;
+    }
+    .container {
+      max-width: 1200px;
+      margin: 0 auto;
+    }
+    .nav-tabs {
+      display: flex;
+      gap: 8px;
+      margin-bottom: 12px;
+    }
+    .nav-tab {
+      text-decoration: none;
+      padding: 9px 15px;
+      border-radius: 10px;
+      font-weight: 700;
+      font-size: 0.88rem;
+      background: var(--panel);
+      color: var(--muted);
+      border: 1px solid var(--border);
+    }
+    .nav-tab.active {
+      background: #2563eb;
+      color: #fff;
+      border-color: #60a5fa;
+    }
+    header {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 14px 16px;
+      margin-bottom: 12px;
+    }
+    header h1 {
+      font-size: 1.15rem;
+      font-weight: 700;
+      margin-bottom: 4px;
+    }
+    header p {
+      font-size: 0.85rem;
+      color: var(--muted);
+    }
+
+    .controls {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 12px;
+      align-items: center;
+    }
+    .btn {
+      background: var(--panel);
+      color: var(--text);
+      border: 1px solid var(--border);
+      padding: 7px 12px;
+      border-radius: 8px;
+      font-size: 0.82rem;
+      cursor: pointer;
+      transition: all 0.15s ease;
+      font-weight: 600;
+      user-select: none;
+    }
+    .btn:hover { border-color: #64748b; }
+    .btn.active {
+      background: #2563eb;
+      border-color: #60a5fa;
+      color: #fff;
+    }
+    .btn.toggle-on {
+      background: #065f46;
+      border-color: #34d399;
+      color: #ecfdf5;
+    }
+    .divider {
+      width: 1px;
+      height: 24px;
+      background: var(--border);
+      margin: 0 2px;
+    }
+
+    .canvas-wrap {
+      background: #0b1120;
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      overflow: auto;
+      position: relative;
+      margin-bottom: 12px;
+      -webkit-overflow-scrolling: touch;
+    }
+    .zoom-bar {
+      position: sticky;
+      top: 8px;
+      left: 8px;
+      z-index: 10;
+      display: inline-flex;
+      gap: 6px;
+      padding: 6px;
+      background: rgba(15, 23, 42, 0.85);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      margin: 8px 0 0 8px;
+      backdrop-filter: blur(4px);
+    }
+    .zoom-bar button {
+      background: var(--panel);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 4px 10px;
+      font-size: 0.82rem;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    #svgHost {
+      padding: 8px 12px 16px;
+      min-width: 960px;
+      transform-origin: top left;
+      transition: transform 0.15s ease;
+    }
+    svg {
+      display: block;
+      width: 100%;
+      height: auto;
+    }
+
+    /* Wire highlighting */
+    .wire-group { transition: opacity 0.2s ease; }
+    .wire-group.dimmed { opacity: 0.12; }
+    .wire-path {
+      fill: none;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+      cursor: pointer;
+      transition: stroke-width 0.15s ease, filter 0.15s ease;
+    }
+    .wire-path:hover {
+      filter: drop-shadow(0 0 5px currentColor);
+    }
+    .hidden-layer { display: none; }
+
+    .info-bar {
+      background: #172554;
+      border: 1px solid #3b82f6;
+      color: #dbeafe;
+      border-radius: 10px;
+      padding: 10px 14px;
+      font-size: 0.86rem;
+      margin-bottom: 12px;
+      min-height: 44px;
+      display: flex;
+      align-items: center;
+    }
+
+    .grid-cards {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(290px, 1fr));
+      gap: 12px;
+    }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 14px;
+    }
+    .card h2 {
+      font-size: 0.95rem;
+      margin-bottom: 10px;
+      color: #fff;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.82rem;
+    }
+    th, td {
+      text-align: left;
+      padding: 6px 8px;
+      border-bottom: 1px solid var(--border);
+    }
+    th { color: var(--muted); font-weight: 600; }
+    .pin-tag {
+      display: inline-block;
+      padding: 1px 6px;
+      border-radius: 4px;
+      font-family: monospace;
+      font-weight: 700;
+      font-size: 0.8rem;
+    }
+    .tag-blue { background: rgba(56, 189, 248, 0.2); color: #7dd3fc; }
+    .tag-green { background: rgba(74, 222, 128, 0.2); color: #86efac; }
+    .tag-red { background: rgba(239, 68, 68, 0.2); color: #fca5a5; }
+    .tag-gray { background: rgba(148, 163, 184, 0.2); color: #e2e8f0; }
+    .tag-purple { background: rgba(192, 132, 252, 0.2); color: #e9d5ff; }
+
+    .warn-list {
+      list-style: none;
+      font-size: 0.84rem;
+    }
+    .warn-list li {
+      padding: 6px 0;
+      border-bottom: 1px solid rgba(148, 163, 184, 0.15);
+    }
+    .warn-list li:last-child { border-bottom: none; }
+    .warn-list strong { color: #fde047; }
+    .danger { color: #f87171 !important; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <nav class="nav-tabs">
+      <a class="nav-tab active" href="index.html">🔌 Skema Jalur</a>
+      <a class="nav-tab" href="kode.html">💻 Kode Arduino (.ino)</a>
+    </nav>
+
+    <header>
+      <h1>Skema Jalur — Mikroskop Kamera HP (Arduino Nano V3 + 2x Mini L298N)</h1>
+      <p>Ketuk tombol filter di bawah untuk menyorot jalur tertentu, atau ketuk kabel di gambar untuk lihat keterangan sambungannya.</p>
+    </header>
+
+    <div class="controls">
+      <button class="btn active" data-filter="all">Semua Jalur</button>
+      <button class="btn" data-filter="power">⚡ Listrik (+5V &amp; GND)</button>
+      <button class="btn" data-filter="zoom">🔵 Zoom (D2–D5)</button>
+      <button class="btn" data-filter="fokus">🟢 Fokus (D6–D9)</button>
+      <button class="btn" data-filter="motor">🟠 Kabel Motor Lensa</button>
+      <button class="btn" data-filter="volt">🟣 Cek Volt (A0)</button>
+      <span class="divider"></span>
+      <button class="btn toggle-on" id="btnDiode">Dioda Penurun Volt: AKTIF</button>
+      <button class="btn toggle-on" id="btnA0">Jalur A0 (Opsional): TAMPIL</button>
+    </div>
+
+    <div class="info-bar" id="infoBar">
+      💡 Tip: Geser gambar ke kanan/kiri jika dibuka dari HP, atau ketuk salah satu kabel berwarna untuk melihat sambungannya.
+    </div>
+
+    <div class="canvas-wrap">
+      <div class="zoom-bar">
+        <button id="zoomOut">− Perkecil</button>
+        <button id="zoomReset">100%</button>
+        <button id="zoomIn">+ Perbesar</button>
+      </div>
+      <div id="svgHost">
+        <svg viewBox="0 0 1160 800" xmlns="http://www.w3.org/2000/svg">
+          <defs>
+            <pattern id="grid" width="20" height="20" patternUnits="userSpaceOnUse">
+              <path d="M 20 0 L 0 0 0 20" fill="none" stroke="#1e293b" stroke-width="0.7" />
+            </pattern>
+            <marker id="arrowWhite" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="#94a3b8" />
+            </marker>
+          </defs>
+
+          <!-- Background grid -->
+          <rect width="1160" height="800" fill="url(#grid)" />
+
+          <!-- ==================== 1. HP ANDROID ==================== -->
+          <g id="comp-hp">
+            <rect x="520" y="16" width="210" height="62" rx="12" fill="#1e293b" stroke="#64748b" stroke-width="2" />
+            <rect x="530" y="24" width="190" height="46" rx="6" fill="#0f172a" stroke="#334155" stroke-width="1" />
+            <text x="625" y="44" text-anchor="middle" fill="#f8fafc" font-size="13" font-weight="700">HP ANDROID</text>
+            <text x="625" y="61" text-anchor="middle" fill="#94a3b8" font-size="10.5">Aplikasi Mikroskop + Kamera</text>
+          </g>
+
+          <!-- USB OTG Cable -->
+          <g class="wire-group" data-group="power">
+            <path class="wire-path" d="M 625 78 L 625 112" stroke="#cbd5e1" stroke-width="6"
+              data-info="Kabel USB OTG: Menghubungkan HP ke Arduino Nano untuk kirim perintah Zoom/Fokus DAN sekaligus memberi listrik 5V ke Arduino Nano." />
+            <rect x="640" y="83" width="128" height="22" rx="5" fill="#1e293b" stroke="#475569" />
+            <text x="704" y="98" text-anchor="middle" fill="#e2e8f0" font-size="10.5" font-weight="600">Kabel USB OTG (Data+5V)</text>
+          </g>
+
+          <!-- ==================== 2. ARDUINO NANO V3 ==================== -->
+          <g id="comp-nano">
+            <!-- Blue PCB -->
+            <rect x="535" y="128" width="180" height="492" rx="10" fill="#1d4ed8" stroke="#60a5fa" stroke-width="2.2" />
+            <!-- USB Port -->
+            <rect x="593" y="112" width="64" height="32" rx="4" fill="#94a3b8" stroke="#e2e8f0" stroke-width="1.5" />
+            <text x="625" y="132" text-anchor="middle" fill="#0f172a" font-size="10" font-weight="800">USB</text>
+            <!-- ATmega328P chip -->
+            <g transform="translate(625 355) rotate(45)">
+              <rect x="-26" y="-26" width="52" height="52" rx="4" fill="#0f172a" stroke="#64748b" stroke-width="1.5" />
+            </g>
+            <text x="625" y="352" text-anchor="middle" fill="#e2e8f0" font-size="8.5" font-weight="700">ATmega</text>
+            <text x="625" y="364" text-anchor="middle" fill="#94a3b8" font-size="8">328P</text>
+            <!-- Board title -->
+            <text x="625" y="210" text-anchor="middle" fill="#dbeafe" font-size="12" font-weight="800">ARDUINO</text>
+            <text x="625" y="226" text-anchor="middle" fill="#93c5fd" font-size="11" font-weight="700">NANO V3</text>
+            <!-- Reset button -->
+            <rect x="613" y="255" width="24" height="18" rx="4" fill="#e2e8f0" stroke="#475569" />
+            <circle cx="625" cy="264" r="5" fill="#f8fafc" stroke="#94a3b8" />
+            <text x="625" y="285" text-anchor="middle" fill="#bfdbfe" font-size="8.5">RESET</text>
+            <!-- ICSP bottom -->
+            <rect x="605" y="575" width="40" height="24" rx="3" fill="#1e3a8a" stroke="#60a5fa" stroke-width="1" />
+            <text x="625" y="591" text-anchor="middle" fill="#93c5fd" font-size="8.5">ICSP</text>
+
+            <!-- LEFT PINS (TX1 .. D12) y = 160 + i*31 -->
+            <!-- 0: TX1 -->
+            <circle cx="548" cy="160" r="6" fill="#475569" stroke="#94a3b8" stroke-width="1.2" />
+            <text x="560" y="164" fill="#93c5fd" opacity="0.55" font-size="10" font-family="monospace">TX1</text>
+            <!-- 1: RX0 -->
+            <circle cx="548" cy="191" r="6" fill="#475569" stroke="#94a3b8" stroke-width="1.2" />
+            <text x="560" y="195" fill="#93c5fd" opacity="0.55" font-size="10" font-family="monospace">RX0</text>
+            <!-- 2: RST -->
+            <circle cx="548" cy="222" r="6" fill="#475569" stroke="#94a3b8" stroke-width="1.2" />
+            <text x="560" y="226" fill="#93c5fd" opacity="0.55" font-size="10" font-family="monospace">RST</text>
+            <!-- 3: GND (active/shared) -->
+            <circle cx="548" cy="253" r="7" fill="#0f172a" stroke="#f8fafc" stroke-width="2" />
+            <text x="560" y="257" fill="#ffffff" font-size="10.5" font-weight="700" font-family="monospace">GND</text>
+            <!-- 4: D2 -->
+            <circle cx="548" cy="284" r="7" fill="#0ea5e9" stroke="#ffffff" stroke-width="2" />
+            <text x="560" y="288" fill="#ffffff" font-size="11" font-weight="800" font-family="monospace">D2</text>
+            <!-- 5: D3 -->
+            <circle cx="548" cy="315" r="7" fill="#0ea5e9" stroke="#ffffff" stroke-width="2" />
+            <text x="560" y="319" fill="#ffffff" font-size="11" font-weight="800" font-family="monospace">D3</text>
+            <!-- 6: D4 -->
+            <circle cx="548" cy="346" r="7" fill="#0ea5e9" stroke="#ffffff" stroke-width="2" />
+            <text x="560" y="350" fill="#ffffff" font-size="11" font-weight="800" font-family="monospace">D4</text>
+            <!-- 7: D5 -->
+            <circle cx="548" cy="377" r="7" fill="#0ea5e9" stroke="#ffffff" stroke-width="2" />
+            <text x="560" y="381" fill="#ffffff" font-size="11" font-weight="800" font-family="monospace">D5</text>
+            <!-- 8: D6 -->
+            <circle cx="548" cy="408" r="7" fill="#22c55e" stroke="#ffffff" stroke-width="2" />
+            <text x="560" y="412" fill="#ffffff" font-size="11" font-weight="800" font-family="monospace">D6</text>
+            <!-- 9: D7 -->
+            <circle cx="548" cy="439" r="7" fill="#22c55e" stroke="#ffffff" stroke-width="2" />
+            <text x="560" y="443" fill="#ffffff" font-size="11" font-weight="800" font-family="monospace">D7</text>
+            <!-- 10: D8 -->
+            <circle cx="548" cy="470" r="7" fill="#22c55e" stroke="#ffffff" stroke-width="2" />
+            <text x="560" y="474" fill="#ffffff" font-size="11" font-weight="800" font-family="monospace">D8</text>
+            <!-- 11: D9 -->
+            <circle cx="548" cy="501" r="7" fill="#22c55e" stroke="#ffffff" stroke-width="2" />
+            <text x="560" y="505" fill="#ffffff" font-size="11" font-weight="800" font-family="monospace">D9</text>
+            <!-- 12: D10 -->
+            <circle cx="548" cy="532" r="6" fill="#475569" stroke="#94a3b8" stroke-width="1.2" />
+            <text x="560" y="536" fill="#93c5fd" opacity="0.55" font-size="10" font-family="monospace">D10</text>
+            <!-- 13: D11 -->
+            <circle cx="548" cy="563" r="6" fill="#475569" stroke="#94a3b8" stroke-width="1.2" />
+            <text x="560" y="567" fill="#93c5fd" opacity="0.55" font-size="10" font-family="monospace">D11</text>
+            <!-- 14: D12 -->
+            <circle cx="548" cy="594" r="6" fill="#475569" stroke="#94a3b8" stroke-width="1.2" />
+            <text x="560" y="598" fill="#93c5fd" opacity="0.55" font-size="10" font-family="monospace">D12</text>
+
+            <!-- RIGHT PINS (VIN .. D13) y = 160 + i*31 -->
+            <!-- 0: VIN -->
+            <circle cx="702" cy="160" r="6" fill="#475569" stroke="#94a3b8" stroke-width="1.2" />
+            <text x="690" y="164" text-anchor="end" fill="#93c5fd" opacity="0.55" font-size="10" font-family="monospace">VIN</text>
+            <!-- 1: GND (active right) -->
+            <circle cx="702" cy="191" r="7" fill="#0f172a" stroke="#f8fafc" stroke-width="2" />
+            <text x="690" y="195" text-anchor="end" fill="#ffffff" font-size="10.5" font-weight="700" font-family="monospace">GND</text>
+            <!-- 2: RST -->
+            <circle cx="702" cy="222" r="6" fill="#475569" stroke="#94a3b8" stroke-width="1.2" />
+            <text x="690" y="226" text-anchor="end" fill="#93c5fd" opacity="0.55" font-size="10" font-family="monospace">RST</text>
+            <!-- 3: 5V (unconnected) -->
+            <circle cx="702" cy="253" r="6" fill="#475569" stroke="#94a3b8" stroke-width="1.2" />
+            <text x="690" y="257" text-anchor="end" fill="#fca5a5" opacity="0.8" font-size="10" font-family="monospace">5V✕</text>
+            <!-- 4..10: A7..A1 -->
+            <circle cx="702" cy="284" r="6" fill="#475569" stroke="#94a3b8" stroke-width="1.2" />
+            <text x="690" y="288" text-anchor="end" fill="#93c5fd" opacity="0.55" font-size="10" font-family="monospace">A7</text>
+            <circle cx="702" cy="315" r="6" fill="#475569" stroke="#94a3b8" stroke-width="1.2" />
+            <text x="690" y="319" text-anchor="end" fill="#93c5fd" opacity="0.55" font-size="10" font-family="monospace">A6</text>
+            <circle cx="702" cy="346" r="6" fill="#475569" stroke="#94a3b8" stroke-width="1.2" />
+            <text x="690" y="350" text-anchor="end" fill="#93c5fd" opacity="0.55" font-size="10" font-family="monospace">A5</text>
+            <circle cx="702" cy="377" r="6" fill="#475569" stroke="#94a3b8" stroke-width="1.2" />
+            <text x="690" y="381" text-anchor="end" fill="#93c5fd" opacity="0.55" font-size="10" font-family="monospace">A4</text>
+            <circle cx="702" cy="408" r="6" fill="#475569" stroke="#94a3b8" stroke-width="1.2" />
+            <text x="690" y="412" text-anchor="end" fill="#93c5fd" opacity="0.55" font-size="10" font-family="monospace">A3</text>
+            <circle cx="702" cy="439" r="6" fill="#475569" stroke="#94a3b8" stroke-width="1.2" />
+            <text x="690" y="443" text-anchor="end" fill="#93c5fd" opacity="0.55" font-size="10" font-family="monospace">A2</text>
+            <circle cx="702" cy="470" r="6" fill="#475569" stroke="#94a3b8" stroke-width="1.2" />
+            <text x="690" y="474" text-anchor="end" fill="#93c5fd" opacity="0.55" font-size="10" font-family="monospace">A1</text>
+            <!-- 11: A0 (Optional Volt) -->
+            <circle cx="702" cy="501" r="7" fill="#a855f7" stroke="#ffffff" stroke-width="2" />
+            <text x="690" y="505" text-anchor="end" fill="#ffffff" font-size="11" font-weight="800" font-family="monospace">A0</text>
+            <!-- 12: REF -->
+            <circle cx="702" cy="532" r="6" fill="#475569" stroke="#94a3b8" stroke-width="1.2" />
+            <text x="690" y="536" text-anchor="end" fill="#93c5fd" opacity="0.55" font-size="10" font-family="monospace">REF</text>
+            <!-- 13: 3V3 -->
+            <circle cx="702" cy="563" r="6" fill="#475569" stroke="#94a3b8" stroke-width="1.2" />
+            <text x="690" y="567" text-anchor="end" fill="#93c5fd" opacity="0.55" font-size="10" font-family="monospace">3V3</text>
+            <!-- 14: D13 -->
+            <circle cx="702" cy="594" r="6" fill="#475569" stroke="#94a3b8" stroke-width="1.2" />
+            <text x="690" y="598" text-anchor="end" fill="#93c5fd" opacity="0.55" font-size="10" font-family="monospace">D13</text>
+
+            <!-- Small note: 5V pin unused -->
+            <text x="716" y="257" fill="#fca5a5" font-size="9.5" font-style="italic">(kosong, sudah dr USB)</text>
+          </g>
+
+          <!-- ==================== 3. MINI L298N #1 (ZOOM) ==================== -->
+          <g id="comp-l298n-1">
+            <rect x="250" y="135" width="185" height="225" rx="8" fill="#991b1b" stroke="#f87171" stroke-width="2.2" />
+            <text x="342" y="156" text-anchor="middle" fill="#ffffff" font-size="12" font-weight="800">MINI L298N #1</text>
+            <text x="342" y="172" text-anchor="middle" fill="#bae6fd" font-size="11" font-weight="700">(Driver Motor ZOOM)</text>
+            <!-- IC MX1508 -->
+            <rect x="315" y="190" width="48" height="82" rx="3" fill="#0f172a" stroke="#64748b" stroke-width="1.5" />
+            <text x="339" y="235" text-anchor="middle" fill="#cbd5e1" font-size="8.5" font-weight="700">MX1508</text>
+            <!-- 2 silver capacitors -->
+            <circle cx="330" cy="306" r="14" fill="#cbd5e1" stroke="#475569" stroke-width="1.5" />
+            <text x="330" y="309" text-anchor="middle" fill="#0f172a" font-size="7.5" font-weight="700">100</text>
+            <circle cx="364" cy="306" r="14" fill="#cbd5e1" stroke="#475569" stroke-width="1.5" />
+            <text x="364" y="309" text-anchor="middle" fill="#0f172a" font-size="7.5" font-weight="700">100</text>
+
+            <!-- Right side: INT1..INT4 pads (matching Nano D2..D5) -->
+            <circle cx="422" cy="195" r="6.5" fill="#0ea5e9" stroke="#fff" stroke-width="1.8" />
+            <text x="410" y="199" text-anchor="end" fill="#fff" font-size="10" font-weight="700" font-family="monospace">INT1</text>
+            <circle cx="422" cy="226" r="6.5" fill="#0ea5e9" stroke="#fff" stroke-width="1.8" />
+            <text x="410" y="230" text-anchor="end" fill="#fff" font-size="10" font-weight="700" font-family="monospace">INT2</text>
+            <circle cx="422" cy="257" r="6.5" fill="#0ea5e9" stroke="#fff" stroke-width="1.8" />
+            <text x="410" y="261" text-anchor="end" fill="#fff" font-size="10" font-weight="700" font-family="monospace">INT3</text>
+            <circle cx="422" cy="288" r="6.5" fill="#0ea5e9" stroke="#fff" stroke-width="1.8" />
+            <text x="410" y="292" text-anchor="end" fill="#fff" font-size="10" font-weight="700" font-family="monospace">INT4</text>
+
+            <!-- Bottom power pads: + and - -->
+            <circle cx="330" cy="346" r="7" fill="#ef4444" stroke="#fff" stroke-width="2" />
+            <text x="330" y="335" text-anchor="middle" fill="#fecaca" font-size="12" font-weight="800">+</text>
+            <circle cx="364" cy="346" r="7" fill="#0f172a" stroke="#fff" stroke-width="2" />
+            <text x="364" y="335" text-anchor="middle" fill="#e2e8f0" font-size="12" font-weight="800">−</text>
+
+            <!-- Left side: MOTOR-A (2) & MOTOR-B (2) -->
+            <circle cx="263" cy="195" r="6.5" fill="#fb923c" stroke="#fff" stroke-width="1.8" />
+            <circle cx="263" cy="226" r="6.5" fill="#fb923c" stroke="#fff" stroke-width="1.8" />
+            <text x="275" y="214" fill="#fed7aa" font-size="9.5" font-weight="700" font-family="monospace">MOT-A</text>
+            <circle cx="263" cy="264" r="6.5" fill="#facc15" stroke="#fff" stroke-width="1.8" />
+            <circle cx="263" cy="295" r="6.5" fill="#facc15" stroke="#fff" stroke-width="1.8" />
+            <text x="275" y="283" fill="#fef08a" font-size="9.5" font-weight="700" font-family="monospace">MOT-B</text>
+          </g>
+
+          <!-- ==================== 4. MINI L298N #2 (FOKUS) ==================== -->
+          <g id="comp-l298n-2">
+            <rect x="250" y="395" width="185" height="225" rx="8" fill="#991b1b" stroke="#f87171" stroke-width="2.2" />
+            <text x="342" y="416" text-anchor="middle" fill="#ffffff" font-size="12" font-weight="800">MINI L298N #2</text>
+            <text x="342" y="432" text-anchor="middle" fill="#bbf7d0" font-size="11" font-weight="700">(Driver Motor FOKUS)</text>
+            <!-- IC MX1508 -->
+            <rect x="315" y="450" width="48" height="82" rx="3" fill="#0f172a" stroke="#64748b" stroke-width="1.5" />
+            <text x="339" y="495" text-anchor="middle" fill="#cbd5e1" font-size="8.5" font-weight="700">MX1508</text>
+            <!-- 2 silver capacitors -->
+            <circle cx="330" cy="566" r="14" fill="#cbd5e1" stroke="#475569" stroke-width="1.5" />
+            <text x="330" y="569" text-anchor="middle" fill="#0f172a" font-size="7.5" font-weight="700">100</text>
+            <circle cx="364" cy="566" r="14" fill="#cbd5e1" stroke="#475569" stroke-width="1.5" />
+            <text x="364" y="569" text-anchor="middle" fill="#0f172a" font-size="7.5" font-weight="700">100</text>
+
+            <!-- Right side: INT1..INT4 pads (matching Nano D6..D9) -->
+            <circle cx="422" cy="455" r="6.5" fill="#22c55e" stroke="#fff" stroke-width="1.8" />
+            <text x="410" y="459" text-anchor="end" fill="#fff" font-size="10" font-weight="700" font-family="monospace">INT1</text>
+            <circle cx="422" cy="486" r="6.5" fill="#22c55e" stroke="#fff" stroke-width="1.8" />
+            <text x="410" y="490" text-anchor="end" fill="#fff" font-size="10" font-weight="700" font-family="monospace">INT2</text>
+            <circle cx="422" cy="517" r="6.5" fill="#22c55e" stroke="#fff" stroke-width="1.8" />
+            <text x="410" y="521" text-anchor="end" fill="#fff" font-size="10" font-weight="700" font-family="monospace">INT3</text>
+            <circle cx="422" cy="548" r="6.5" fill="#22c55e" stroke="#fff" stroke-width="1.8" />
+            <text x="410" y="552" text-anchor="end" fill="#fff" font-size="10" font-weight="700" font-family="monospace">INT4</text>
+
+            <!-- Bottom power pads: + and - -->
+            <circle cx="330" cy="606" r="7" fill="#ef4444" stroke="#fff" stroke-width="2" />
+            <text x="330" y="595" text-anchor="middle" fill="#fecaca" font-size="12" font-weight="800">+</text>
+            <circle cx="364" cy="606" r="7" fill="#0f172a" stroke="#fff" stroke-width="2" />
+            <text x="364" y="595" text-anchor="middle" fill="#e2e8f0" font-size="12" font-weight="800">−</text>
+
+            <!-- Left side: MOTOR-A & MOTOR-B -->
+            <circle cx="263" cy="455" r="6.5" fill="#fb923c" stroke="#fff" stroke-width="1.8" />
+            <circle cx="263" cy="486" r="6.5" fill="#fb923c" stroke="#fff" stroke-width="1.8" />
+            <text x="275" y="474" fill="#fed7aa" font-size="9.5" font-weight="700" font-family="monospace">MOT-A</text>
+            <circle cx="263" cy="524" r="6.5" fill="#facc15" stroke="#fff" stroke-width="1.8" />
+            <circle cx="263" cy="555" r="6.5" fill="#facc15" stroke="#fff" stroke-width="1.8" />
+            <text x="275" y="543" fill="#fef08a" font-size="9.5" font-weight="700" font-family="monospace">MOT-B</text>
+          </g>
+
+          <!-- ==================== 5. LENSA HANDYCAM (2 MOTOR) ==================== -->
+          <g id="comp-lens">
+            <rect x="20" y="135" width="165" height="485" rx="12" fill="#1e293b" stroke="#64748b" stroke-width="2" stroke-dasharray="6 4" />
+            <text x="102" y="158" text-anchor="middle" fill="#f8fafc" font-size="12" font-weight="800">LENSA HANDYCAM</text>
+
+            <!-- Motor Zoom -->
+            <rect x="34" y="176" width="136" height="142" rx="10" fill="#334155" stroke="#38bdf8" stroke-width="2" />
+            <text x="102" y="198" text-anchor="middle" fill="#7dd3fc" font-size="11.5" font-weight="800">MOTOR ZOOM</text>
+            <text x="102" y="213" text-anchor="middle" fill="#cbd5e1" font-size="9.5">(Stepper 4 kaki)</text>
+            <text x="155" y="214" text-anchor="end" fill="#fed7aa" font-size="9">Koil A</text>
+            <text x="155" y="284" text-anchor="end" fill="#fef08a" font-size="9">Koil B</text>
+            <circle cx="170" cy="195" r="5" fill="#fb923c" />
+            <circle cx="170" cy="226" r="5" fill="#fb923c" />
+            <circle cx="170" cy="264" r="5" fill="#facc15" />
+            <circle cx="170" cy="295" r="5" fill="#facc15" />
+
+            <!-- Motor Fokus -->
+            <rect x="34" y="436" width="136" height="142" rx="10" fill="#334155" stroke="#4ade80" stroke-width="2" />
+            <text x="102" y="458" text-anchor="middle" fill="#86efac" font-size="11.5" font-weight="800">MOTOR FOKUS</text>
+            <text x="102" y="473" text-anchor="middle" fill="#cbd5e1" font-size="9.5">(Stepper 4 kaki)</text>
+            <text x="155" y="474" text-anchor="end" fill="#fed7aa" font-size="9">Koil A</text>
+            <text x="155" y="544" text-anchor="end" fill="#fef08a" font-size="9">Koil B</text>
+            <circle cx="170" cy="455" r="5" fill="#fb923c" />
+            <circle cx="170" cy="486" r="5" fill="#fb923c" />
+            <circle cx="170" cy="524" r="5" fill="#facc15" />
+            <circle cx="170" cy="555" r="5" fill="#facc15" />
+
+            <text x="102" y="365" text-anchor="middle" fill="#94a3b8" font-size="9.5">Cek pasangan Koil A &amp; B</text>
+            <text x="102" y="380" text-anchor="middle" fill="#94a3b8" font-size="9.5">pakai multitester (Ohm)</text>
+            <text x="102" y="395" text-anchor="middle" fill="#94a3b8" font-size="9.5">sekitar 15Ω – 40Ω</text>
+          </g>
+
+          <!-- ==================== 6. CHARGER 5V 2A ==================== -->
+          <g id="comp-charger">
+            <rect x="950" y="145" width="195" height="145" rx="12" fill="#1e293b" stroke="#f59e0b" stroke-width="2.2" />
+            <text x="1047" y="172" text-anchor="middle" fill="#fde047" font-size="13.5" font-weight="800">CHARGER HP</text>
+            <text x="1047" y="192" text-anchor="middle" fill="#ffffff" font-size="13" font-weight="700">5V — 2A</text>
+            <text x="1047" y="212" text-anchor="middle" fill="#f87171" font-size="10" font-weight="700">JANGAN PAKAI 12V!</text>
+
+            <!-- Output terminals -->
+            <circle cx="968" cy="244" r="8" fill="#ef4444" stroke="#fff" stroke-width="2" />
+            <text x="985" y="248" fill="#fca5a5" font-size="11" font-weight="800">+5V (Merah)</text>
+            <circle cx="968" cy="272" r="8" fill="#0f172a" stroke="#fff" stroke-width="2" />
+            <text x="985" y="276" fill="#e2e8f0" font-size="11" font-weight="800">− GND (Hitam)</text>
+          </g>
+
+          <!-- ==================== WIRES: ZOOM (D2-D5 -> L298N #1) ==================== -->
+          <g class="wire-group" data-group="zoom">
+            <path class="wire-path" d="M 541 284 L 490 284 L 490 195 L 429 195" stroke="#38bdf8" stroke-width="3.5"
+              data-info="ZOOM 1: Pin D2 Arduino Nano ➔ INT1 Mini L298N #1 (Zoom)" />
+            <path class="wire-path" d="M 541 315 L 478 315 L 478 226 L 429 226" stroke="#0ea5e9" stroke-width="3.5"
+              data-info="ZOOM 2: Pin D3 Arduino Nano ➔ INT2 Mini L298N #1 (Zoom)" />
+            <path class="wire-path" d="M 541 346 L 466 346 L 466 257 L 429 257" stroke="#0284c7" stroke-width="3.5"
+              data-info="ZOOM 3: Pin D4 Arduino Nano ➔ INT3 Mini L298N #1 (Zoom)" />
+            <path class="wire-path" d="M 541 377 L 454 377 L 454 288 L 429 288" stroke="#7dd3fc" stroke-width="3.5"
+              data-info="ZOOM 4: Pin D5 Arduino Nano ➔ INT4 Mini L298N #1 (Zoom)" />
+          </g>
+
+          <!-- ==================== WIRES: FOKUS (D6-D9 -> L298N #2) ==================== -->
+          <g class="wire-group" data-group="fokus">
+            <path class="wire-path" d="M 541 408 L 454 408 L 454 455 L 429 455" stroke="#4ade80" stroke-width="3.5"
+              data-info="FOKUS 1: Pin D6 Arduino Nano ➔ INT1 Mini L298N #2 (Fokus)" />
+            <path class="wire-path" d="M 541 439 L 466 439 L 466 486 L 429 486" stroke="#22c55e" stroke-width="3.5"
+              data-info="FOKUS 2: Pin D7 Arduino Nano ➔ INT2 Mini L298N #2 (Fokus)" />
+            <path class="wire-path" d="M 541 470 L 478 470 L 478 517 L 429 517" stroke="#16a34a" stroke-width="3.5"
+              data-info="FOKUS 3: Pin D8 Arduino Nano ➔ INT3 Mini L298N #2 (Fokus)" />
+            <path class="wire-path" d="M 541 501 L 490 501 L 490 548 L 429 548" stroke="#86efac" stroke-width="3.5"
+              data-info="FOKUS 4: Pin D9 Arduino Nano ➔ INT4 Mini L298N #2 (Fokus)" />
+          </g>
+
+          <!-- ==================== WIRES: MOTORS (L298N -> LENSA) ==================== -->
+          <g class="wire-group" data-group="motor">
+            <!-- Zoom motor -->
+            <path class="wire-path" d="M 256 195 L 175 195" stroke="#fb923c" stroke-width="3.5"
+              data-info="Motor ZOOM Koil A (1): MOTOR-A atas Mini L298N #1 ➔ kaki 1 Koil A motor Zoom" />
+            <path class="wire-path" d="M 256 226 L 175 226" stroke="#f97316" stroke-width="3.5"
+              data-info="Motor ZOOM Koil A (2): MOTOR-A bawah Mini L298N #1 ➔ kaki 2 Koil A motor Zoom" />
+            <path class="wire-path" d="M 256 264 L 175 264" stroke="#facc15" stroke-width="3.5"
+              data-info="Motor ZOOM Koil B (1): MOTOR-B atas Mini L298N #1 ➔ kaki 1 Koil B motor Zoom" />
+            <path class="wire-path" d="M 256 295 L 175 295" stroke="#eab308" stroke-width="3.5"
+              data-info="Motor ZOOM Koil B (2): MOTOR-B bawah Mini L298N #1 ➔ kaki 2 Koil B motor Zoom" />
+
+            <!-- Fokus motor -->
+            <path class="wire-path" d="M 256 455 L 175 455" stroke="#fb923c" stroke-width="3.5"
+              data-info="Motor FOKUS Koil A (1): MOTOR-A atas Mini L298N #2 ➔ kaki 1 Koil A motor Fokus" />
+            <path class="wire-path" d="M 256 486 L 175 486" stroke="#f97316" stroke-width="3.5"
+              data-info="Motor FOKUS Koil A (2): MOTOR-A bawah Mini L298N #2 ➔ kaki 2 Koil A motor Fokus" />
+            <path class="wire-path" d="M 256 524 L 175 524" stroke="#facc15" stroke-width="3.5"
+              data-info="Motor FOKUS Koil B (1): MOTOR-B atas Mini L298N #2 ➔ kaki 1 Koil B motor Fokus" />
+            <path class="wire-path" d="M 256 555 L 175 555" stroke="#eab308" stroke-width="3.5"
+              data-info="Motor FOKUS Koil B (2): MOTOR-B bawah Mini L298N #2 ➔ kaki 2 Koil B motor Fokus" />
+          </g>
+
+          <!-- ==================== WIRES: POWER (+5V & GND) ==================== -->
+          <g class="wire-group" data-group="power">
+            <!-- +5V RED RAIL from Charger (+ at 968,244 -> right-down along x=996) down to y=680 across to L298N #2 (+) and up to L298N #1 (+) -->
+            <path class="wire-path" d="M 960 244 L 934 244 L 934 316 L 996 316 L 996 680 L 214 680 L 214 372 L 330 372 L 330 353" stroke="#ef4444" stroke-width="4"
+              data-info="Jalur +5V Motor (Merah): Dari +5V Charger (lewat dioda jika dipakai) ➔ lubang (+) Mini L298N #1 & #2. JANGAN sambung ke pin 5V Arduino!" />
+            <!-- Branch to L298N #2 (+) -->
+            <path class="wire-path" d="M 330 680 L 330 613" stroke="#ef4444" stroke-width="4"
+              data-info="Cabang +5V Motor ➔ lubang (+) Mini L298N #2 (Fokus)" />
+            <circle cx="330" cy="680" r="5.5" fill="#ef4444" stroke="#fff" stroke-width="1.2" />
+
+            <!-- Optional Diode Symbol on +5V vertical line (x=996, y=345..435) -->
+            <g id="diodeOverlay">
+              <rect x="960" y="340" width="72" height="90" rx="8" fill="#1e293b" stroke="#f87171" stroke-width="1.5" />
+              <!-- Diode 1 -->
+              <polygon points="986,354 1006,354 996,372" fill="#f87171" stroke="#fff" stroke-width="1" />
+              <line x1="986" y1="374" x2="1006" y2="374" stroke="#fff" stroke-width="2.5" />
+              <!-- Diode 2 -->
+              <polygon points="986,388 1006,388 996,406" fill="#f87171" stroke="#fff" stroke-width="1" />
+              <line x1="986" y1="408" x2="1006" y2="408" stroke="#fff" stroke-width="2.5" />
+              <text x="1040" y="368" fill="#fca5a5" font-size="10.5" font-weight="700">1–2x Dioda</text>
+              <text x="1040" y="383" fill="#fca5a5" font-size="10" font-weight="700">1N4007</text>
+              <text x="1040" y="399" fill="#cbd5e1" font-size="9">(opsional:</text>
+              <text x="1040" y="412" fill="#cbd5e1" font-size="9">~3,6V–4,3V)</text>
+              <text x="1040" y="426" fill="#94a3b8" font-size="8.5">Garis ke bawah</text>
+            </g>
+
+            <!-- GND RAIL: Charger (− at 968,272) -> left to x=906 -> straight down to y=730 -> left to L298N #2 (−) & #1 (−), AND up to Nano right GND (y=191) -->
+            <path class="wire-path" d="M 960 272 L 906 272 L 906 730 L 232 730 L 232 384 L 364 384 L 364 353" stroke="#94a3b8" stroke-width="4"
+              data-info="Jalur GND / Minus (WAJIB GABUNG SEMUA): Charger (−) ➔ Mini L298N #1 (−) ➔ Mini L298N #2 (−) ➔ Pin GND Arduino Nano!" />
+            <!-- Branch to L298N #2 (-) -->
+            <path class="wire-path" d="M 364 730 L 364 613" stroke="#94a3b8" stroke-width="4"
+              data-info="Cabang GND ➔ lubang (−) Mini L298N #2 (Fokus)" />
+            <circle cx="364" cy="730" r="5.5" fill="#94a3b8" stroke="#0f172a" stroke-width="1.2" />
+
+            <!-- Branch GND up to Arduino Nano Right GND (x=702, y=191) -->
+            <path class="wire-path" d="M 906 272 L 906 191 L 709 191" stroke="#94a3b8" stroke-width="4"
+              data-info="WAJIB: Jalur GND dari Charger juga masuk ke Pin GND Arduino Nano (boleh pakai GND kanan atau GND kiri — keduanya tersambung di dalam papan Nano)." />
+            <circle cx="906" cy="272" r="5.5" fill="#94a3b8" stroke="#0f172a" stroke-width="1.2" />
+
+            <!-- Labels along bottom rails -->
+            <rect x="465" y="667" width="190" height="24" rx="5" fill="#450a0a" stroke="#ef4444" />
+            <text x="560" y="683" text-anchor="middle" fill="#fecaca" font-size="10.5" font-weight="700">JALUR + MOTOR (+3,6V – 5V)</text>
+
+            <rect x="465" y="717" width="210" height="24" rx="5" fill="#1e293b" stroke="#94a3b8" />
+            <text x="570" y="733" text-anchor="middle" fill="#f1f5f9" font-size="10.5" font-weight="700">JALUR − GND (GABUNG SEMUA!)</text>
+          </g>
+
+          <!-- ==================== WIRES: OPTIONAL A0 VOLTAGE SENSE ==================== -->
+          <g class="wire-group" data-group="volt" id="layerA0">
+            <!-- Box around voltage divider (cleanly between Nano x=715 and GND rail x=906) -->
+            <rect x="740" y="468" width="142" height="170" rx="8" fill="rgba(88, 28, 135, 0.24)" stroke="#a855f7" stroke-width="1.5" stroke-dasharray="5 4" />
+            <text x="811" y="486" text-anchor="middle" fill="#e9d5ff" font-size="10" font-weight="700">OPSIONAL: CEK VOLT</text>
+
+            <!-- Tap from +5V rail (x=996, y=565) jumping neatly over GND rail to R1 -->
+            <path class="wire-path" d="M 996 565 L 862 565" stroke="#c084fc" stroke-width="3"
+              data-info="Sensor Voltase A0: Ambil dari jalur + motor ➔ Resistor 10kΩ (R1) ➔ masuk ke pin A0 Arduino." />
+            <circle cx="996" cy="565" r="5" fill="#c084fc" stroke="#fff" stroke-width="1.2" />
+
+            <!-- Resistor R1 (horizontal 812..862) -->
+            <rect x="812" y="555" width="50" height="20" rx="4" fill="#3b0764" stroke="#c084fc" stroke-width="1.8" />
+            <text x="837" y="569" text-anchor="middle" fill="#f3e8ff" font-size="9.5" font-weight="700">10kΩ</text>
+
+            <!-- Node to A0 -->
+            <path class="wire-path" d="M 812 565 L 775 565 L 775 501 L 709 501" stroke="#c084fc" stroke-width="3.2"
+              data-info="Titik tengah pembagi tegangan (2x resistor 10kΩ) masuk ke pin A0 Arduino Nano untuk menampilkan Voltase asli di bar atas aplikasi." />
+            <circle cx="775" cy="565" r="4.5" fill="#c084fc" stroke="#fff" stroke-width="1" />
+
+            <!-- Resistor R2 (vertical down to GND rail at x=906) -->
+            <path class="wire-path" d="M 775 565 L 775 585" stroke="#c084fc" stroke-width="3" />
+            <rect x="752" y="585" width="46" height="24" rx="4" fill="#3b0764" stroke="#c084fc" stroke-width="1.8" />
+            <text x="775" y="601" text-anchor="middle" fill="#f3e8ff" font-size="9.5" font-weight="700">10kΩ</text>
+            <path class="wire-path" d="M 775 609 L 775 625 L 906 625" stroke="#c084fc" stroke-width="3" stroke-dasharray="6 3"
+              data-info="Kaki bawah Resistor 10kΩ kedua disambung ke jalur GND." />
+            <circle cx="906" cy="625" r="5" fill="#c084fc" stroke="#fff" stroke-width="1.2" />
+          </g>
+        </svg>
+      </div>
+    </div>
+
+    <div class="grid-cards">
+      <div class="card">
+        <h2>📋 Ringkasan Kaki Arduino Nano yang Dipakai</h2>
+        <table>
+          <thead>
+            <tr><th>Pin Nano</th><th>Sambung Ke</th><th>Fungsi</th></tr>
+          </thead>
+          <tbody>
+            <tr><td><span class="pin-tag tag-gray">GND</span></td><td><code>−</code> Charger &amp; kedua Mini L298N</td><td>Ground bersama (wajib)</td></tr>
+            <tr><td><span class="pin-tag tag-blue">D2, D3, D4, D5</span></td><td><code>INT1–INT4</code> Mini L298N #1</td><td>Kontrol Motor ZOOM</td></tr>
+            <tr><td><span class="pin-tag tag-green">D6, D7, D8, D9</span></td><td><code>INT1–INT4</code> Mini L298N #2</td><td>Kontrol Motor FOKUS</td></tr>
+            <tr><td><span class="pin-tag tag-purple">A0</span></td><td>Pembagi 2x 10kΩ dari <code>+</code> motor</td><td>Opsional: baca Voltase</td></tr>
+            <tr><td><span class="pin-tag tag-red">Pin Lainnya</span></td><td>Biarkan kosong (tidak disambung)</td><td>—</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="card">
+        <h2>⚠️ 4 Aturan Wajib Sebelum Colok Listrik</h2>
+        <ul class="warn-list">
+          <li><strong class="danger">1. JANGAN pakai adaptor 12V!</strong> Mini L298N (MX1508) batas maksimalnya 10V &amp; motor lensa cuma 3V–5V. Pakai <strong>Charger 5V 2A</strong> saja.</li>
+          <li><strong>2. Pisahkan jalur +5V Charger dari pin 5V Arduino.</strong> Arduino Nano sudah dapat listrik otomatis dari kabel USB OTG HP.</li>
+          <li><strong>3. Gabungkan semua jalur GND (−).</strong> Minus charger, minus kedua Mini L298N, dan pin <code>GND</code> Arduino wajib nyambung jadi satu.</li>
+          <li><strong>4. Cek pasangan kabel motor pakai multitester (Ohm).</strong> Dua kaki yang nyambung (~15Ω–40Ω) masuk <code>MOTOR-A</code>, dua kaki lainnya masuk <code>MOTOR-B</code>.</li>
+        </ul>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const filterBtns = document.querySelectorAll('[data-filter]');
+    const wireGroups = document.querySelectorAll('.wire-group');
+    const infoBar = document.getElementById('infoBar');
+
+    filterBtns.forEach(btn => {
+      btn.addEventListener('click', () => {
+        filterBtns.forEach(b => b.classList.remove('active'));
+        btn.classList.add('active');
+        const filter = btn.dataset.filter;
+        wireGroups.forEach(g => {
+          if (filter === 'all' || g.dataset.group === filter) {
+            g.classList.remove('dimmed');
+          } else {
+            g.classList.add('dimmed');
+          }
+        });
+      });
+    });
+
+    document.querySelectorAll('.wire-path[data-info]').forEach(path => {
+      path.addEventListener('click', () => {
+        infoBar.textContent = '🔌 ' + path.dataset.info;
+      });
+    });
+
+    // Toggle diode overlay
+    const btnDiode = document.getElementById('btnDiode');
+    const diodeOverlay = document.getElementById('diodeOverlay');
+    let diodeOn = true;
+    btnDiode.addEventListener('click', () => {
+      diodeOn = !diodeOn;
+      diodeOverlay.classList.toggle('hidden-layer', !diodeOn);
+      btnDiode.textContent = diodeOn ? 'Dioda Penurun Volt: AKTIF' : 'Dioda Penurun Volt: LANGSUNG 5V';
+      btnDiode.classList.toggle('toggle-on', diodeOn);
+    });
+
+    // Toggle A0 overlay
+    const btnA0 = document.getElementById('btnA0');
+    const layerA0 = document.getElementById('layerA0');
+    let a0On = true;
+    btnA0.addEventListener('click', () => {
+      a0On = !a0On;
+      layerA0.classList.toggle('hidden-layer', !a0On);
+      btnA0.textContent = a0On ? 'Jalur A0 (Opsional): TAMPIL' : 'Jalur A0 (Opsional): SEMBUNYI';
+      btnA0.classList.toggle('toggle-on', a0On);
+    });
+
+    // Zoom controls
+    let scale = 1;
+    const svgHost = document.getElementById('svgHost');
+    function applyZoom() {
+      svgHost.style.transform = `scale(${scale})`;
+      document.getElementById('zoomReset').textContent = Math.round(scale * 100) + '%';
+    }
+    document.getElementById('zoomIn').addEventListener('click', () => {
+      scale = Math.min(2.2, +(scale + 0.2).toFixed(2));
+      applyZoom();
+    });
+    document.getElementById('zoomOut').addEventListener('click', () => {
+      scale = Math.max(0.5, +(scale - 0.2).toFixed(2));
+      applyZoom();
+    });
+    document.getElementById('zoomReset').addEventListener('click', () => {
+      scale = 1;
+      applyZoom();
+    });
+  </script>
+</body>
+</html>

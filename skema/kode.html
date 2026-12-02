@@ -1,0 +1,223 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Kode Arduino Nano V3 — Mikroskop Kamera HP</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --panel: #1e293b;
+      --border: #334155;
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+      padding: 12px;
+    }
+    .container { max-width: 1100px; margin: 0 auto; }
+
+    .nav-tabs {
+      display: flex;
+      gap: 8px;
+      margin-bottom: 12px;
+    }
+    .nav-tab {
+      text-decoration: none;
+      padding: 9px 15px;
+      border-radius: 10px;
+      font-weight: 700;
+      font-size: 0.88rem;
+      background: var(--panel);
+      color: var(--muted);
+      border: 1px solid var(--border);
+    }
+    .nav-tab.active {
+      background: #2563eb;
+      color: #fff;
+      border-color: #60a5fa;
+    }
+
+    header {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 14px 16px;
+      margin-bottom: 12px;
+    }
+    header h1 { font-size: 1.15rem; margin-bottom: 4px; }
+    header p { font-size: 0.85rem; color: var(--muted); }
+
+    .actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 12px;
+    }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 10px 16px;
+      border-radius: 10px;
+      font-size: 0.88rem;
+      font-weight: 700;
+      border: none;
+      cursor: pointer;
+      text-decoration: none;
+      transition: transform 0.1s ease, opacity 0.15s ease;
+    }
+    .btn:active { transform: scale(0.97); }
+    .btn-primary { background: #16a34a; color: #fff; }
+    .btn-secondary { background: #2563eb; color: #fff; }
+
+    .grid-guide {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+      gap: 12px;
+      margin-bottom: 12px;
+    }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 14px;
+    }
+    .card h2 { font-size: 0.94rem; margin-bottom: 8px; color: #fff; }
+    .card ul {
+      list-style: none;
+      font-size: 0.84rem;
+      color: #cbd5e1;
+    }
+    .card li {
+      padding: 4px 0;
+      border-bottom: 1px solid rgba(148, 163, 184, 0.12);
+    }
+    .card li:last-child { border-bottom: none; }
+    code {
+      background: #0f172a;
+      color: #7dd3fc;
+      padding: 1px 6px;
+      border-radius: 5px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.82rem;
+    }
+
+    .code-wrap {
+      background: #020617;
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      overflow: hidden;
+    }
+    .code-head {
+      background: #1e293b;
+      padding: 9px 14px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      border-bottom: 1px solid var(--border);
+      font-size: 0.82rem;
+      color: var(--muted);
+      font-family: monospace;
+    }
+    pre {
+      padding: 14px;
+      overflow-x: auto;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.8rem;
+      line-height: 1.55;
+      color: #e2e8f0;
+      tab-size: 2;
+      -webkit-overflow-scrolling: touch;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <nav class="nav-tabs">
+      <a class="nav-tab" href="index.html">🔌 Skema Jalur</a>
+      <a class="nav-tab active" href="kode.html">💻 Kode Arduino (.ino)</a>
+    </nav>
+
+    <header>
+      <h1>Kode Firmware Arduino Nano V3 — <code>mikroskop_nano.ino</code></h1>
+      <p>Tanpa library tambahan — tinggal copy atau download, lalu langsung upload ke Arduino Nano V3 saat barang sudah datang.</p>
+    </header>
+
+    <div class="actions">
+      <button class="btn btn-primary" id="btnCopy">📋 Copy Semua Kode</button>
+      <a class="btn btn-secondary" href="mikroskop_nano.ino" download="mikroskop_nano.ino">⬇️ Download mikroskop_nano.ino</a>
+    </div>
+
+    <div class="grid-guide">
+      <div class="card">
+        <h2>🚀 Cara Flash ke Arduino Nano V3</h2>
+        <ul>
+          <li><strong>Aplikasi:</strong> Arduino IDE (PC) atau <strong>ArduinoDroid</strong> (langsung dari HP pakai USB OTG).</li>
+          <li><strong>Board:</strong> pilih <code>Arduino Nano</code></li>
+          <li><strong>Processor:</strong> pilih <code>ATmega328P</code> <em>(kalau gagal upload, ganti ke <code>ATmega328P (Old Bootloader)</code> — umum di Nano clone)</em>.</li>
+          <li><strong>Library:</strong> <strong>Tidak perlu install library apa pun!</strong></li>
+        </ul>
+      </div>
+
+      <div class="card">
+        <h2>🧪 Cara Tes Cepat di Serial Monitor</h2>
+        <ul>
+          <li>Buka <strong>Serial Monitor</strong>, set baud rate <code>115200</code> &amp; akhiran <code>Newline</code>.</li>
+          <li>Ketik <code>Z:50</code> lalu kirim → Motor Zoom maju 50 langkah (<code>Z:-50</code> untuk mundur).</li>
+          <li>Ketik <code>F:30</code> lalu kirim → Motor Fokus maju 30 langkah (<code>F:-30</code> untuk mundur).</li>
+          <li>Ketik <code>SZ:40</code> / <code>SF:40</code> → atur kecepatan (1–100).</li>
+          <li>Ketik <code>M:0</code> (hemat/dingin), <code>M:1</code> (halus/default), atau <code>M:2</code> (kuat).</li>
+          <li>Ketik <code>S</code> → Stop darurat semua motor.</li>
+        </ul>
+      </div>
+    </div>
+
+    <div class="code-wrap">
+      <div class="code-head">
+        <span>arduino/mikroskop_nano/mikroskop_nano.ino</span>
+        <span id="lineCount">Memuat kode...</span>
+      </div>
+      <pre id="codeBlock">Memuat mikroskop_nano.ino ...</pre>
+    </div>
+  </div>
+
+  <script>
+    let rawCode = '';
+    fetch('mikroskop_nano.ino')
+      .then(r => r.text())
+      .then(txt => {
+        rawCode = txt;
+        document.getElementById('codeBlock').textContent = txt;
+        const lines = txt.split('\n').length;
+        document.getElementById('lineCount').textContent = lines + ' baris';
+      })
+      .catch(() => {
+        document.getElementById('codeBlock').textContent = 'Gagal memuat file mikroskop_nano.ino';
+      });
+
+    const btnCopy = document.getElementById('btnCopy');
+    btnCopy.addEventListener('click', async () => {
+      if (!rawCode) return;
+      try {
+        await navigator.clipboard.writeText(rawCode);
+      } catch {
+        const ta = document.createElement('textarea');
+        ta.value = rawCode;
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand('copy');
+        document.body.removeChild(ta);
+      }
+      const old = btnCopy.textContent;
+      btnCopy.textContent = '✅ Berhasil Di-copy!';
+      setTimeout(() => { btnCopy.textContent = old; }, 2000);
+    });
+  </script>
+</body>
+</html>
