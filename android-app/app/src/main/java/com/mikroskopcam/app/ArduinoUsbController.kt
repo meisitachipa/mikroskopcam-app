@@ -18,6 +18,7 @@ import java.io.IOException
 
 data class ArduinoTelemetry(
     val connected: Boolean = false,
+    val chipName: String = "",
     val voltage: Float? = null,
     val zoomPos: Long = 0L,
     val focusPos: Long = 0L,
@@ -31,8 +32,17 @@ class ArduinoUsbController(
 ) : SerialInputOutputManager.Listener {
 
     companion object {
-        private const val ACTION_USB_PERMISSION = "com.mikroskopcam.app.USB_PERMISSION"
+        private const val ACTION_USB_PERMISSION = "com.mikroskopcam.app.USB_PERMISSION_SERIAL"
         private const val BAUD_RATE = 115200
+
+        fun detectChipName(device: UsbDevice): String = when (device.vendorId) {
+            6790 -> "CH340"
+            1027 -> "FTDI"
+            4292 -> "CP210x"
+            1659 -> "PL2303"
+            9025, 10755 -> "CDC"
+            else -> "SER"
+        }
     }
 
     private val usbManager = context.getSystemService(Context.USB_SERVICE) as UsbManager
@@ -41,10 +51,14 @@ class ArduinoUsbController(
 
     private var serialPort: UsbSerialPort? = null
     private var ioManager: SerialInputOutputManager? = null
+    private var connectedDeviceId: Int = -1
     private val lineBuffer = StringBuilder()
 
     @Volatile
     private var currentTelemetry = ArduinoTelemetry()
+
+    @Volatile
+    var pausedForFlashing: Boolean = false
 
     private var receiversRegistered = false
 
@@ -53,9 +67,9 @@ class ArduinoUsbController(
             if (intent.action != ACTION_USB_PERMISSION) return
             val granted = intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)
             val device = getUsbDeviceExtra(intent)
-            if (granted && device != null) {
+            if (granted && device != null && !pausedForFlashing) {
                 connectDevice(device)
-            } else {
+            } else if (!granted) {
                 publishState(ArduinoTelemetry(connected = false))
             }
         }
@@ -63,9 +77,17 @@ class ArduinoUsbController(
 
     private val attachReceiver = object : BroadcastReceiver() {
         override fun onReceive(ctx: Context, intent: Intent) {
+            val dev = getUsbDeviceExtra(intent)
             when (intent.action) {
-                UsbManager.ACTION_USB_DEVICE_ATTACHED -> scanAndConnect()
-                UsbManager.ACTION_USB_DEVICE_DETACHED -> disconnect()
+                UsbManager.ACTION_USB_DEVICE_ATTACHED -> {
+                    if (!pausedForFlashing) scanAndConnect()
+                }
+                UsbManager.ACTION_USB_DEVICE_DETACHED -> {
+                    // Hanya putus jika perangkat yang dicabut memang Arduino Nano (aman di USB Hub!)
+                    if (dev == null || dev.deviceId == connectedDeviceId) {
+                        disconnect()
+                    }
+                }
             }
         }
     }
@@ -99,7 +121,9 @@ class ArduinoUsbController(
             )
             receiversRegistered = true
         }
-        scanAndConnect()
+        if (!pausedForFlashing) {
+            scanAndConnect()
+        }
     }
 
     fun stop() {
@@ -113,7 +137,7 @@ class ArduinoUsbController(
     }
 
     fun scanAndConnect() {
-        if (serialPort != null) return
+        if (serialPort != null || pausedForFlashing) return
         val drivers = try {
             UsbSerialProber.getDefaultProber().findAllDrivers(usbManager)
         } catch (_: Exception) {
@@ -127,20 +151,24 @@ class ArduinoUsbController(
         if (usbManager.hasPermission(device)) {
             connectDevice(device)
         } else {
-            val permIntent = Intent(ACTION_USB_PERMISSION).apply {
-                setPackage(context.packageName)
-            }
-            val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
-            } else {
-                PendingIntent.FLAG_UPDATE_CURRENT
-            }
-            val pi = PendingIntent.getBroadcast(context, 0, permIntent, flags)
-            try {
-                usbManager.requestPermission(device, pi)
-            } catch (_: Exception) {
-                publishState(ArduinoTelemetry(connected = false))
-            }
+            requestSerialPermission(device)
+        }
+    }
+
+    fun requestSerialPermission(device: UsbDevice) {
+        val permIntent = Intent(ACTION_USB_PERMISSION).apply {
+            setPackage(context.packageName)
+        }
+        val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
+        } else {
+            PendingIntent.FLAG_UPDATE_CURRENT
+        }
+        val pi = PendingIntent.getBroadcast(context, 2, permIntent, flags)
+        try {
+            usbManager.requestPermission(device, pi)
+        } catch (_: Exception) {
+            publishState(ArduinoTelemetry(connected = false))
         }
     }
 
@@ -159,14 +187,15 @@ class ArduinoUsbController(
             } catch (_: Exception) {}
 
             serialPort = port
+            connectedDeviceId = device.deviceId
+            val chip = detectChipName(device)
             ioManager = SerialInputOutputManager(port, this).also {
                 it.start()
             }
-            publishState(currentTelemetry.copy(connected = true))
-            // Tunggu 2.2 detik agar Nano (baik New Bootloader maupun Old Bootloader clone)
-            // selesai auto-reset DTR, lalu sinkronkan kecepatan & mode dari aplikasi!
+            publishState(currentTelemetry.copy(connected = true, chipName = chip))
+
             mainHandler.postDelayed({
-                if (serialPort != null) {
+                if (serialPort != null && !pausedForFlashing) {
                     onConnectedReady()
                     sendRaw("STAT\n")
                 }
@@ -184,6 +213,7 @@ class ArduinoUsbController(
             try { serialPort?.close() } catch (_: Exception) {}
             serialPort = null
         }
+        connectedDeviceId = -1
         publishState(ArduinoTelemetry(connected = false))
     }
 
@@ -205,6 +235,7 @@ class ArduinoUsbController(
     fun sendStop() = sendRaw("S\n")
 
     private fun sendRaw(cmd: String) {
+        if (pausedForFlashing) return
         val bytes = cmd.toByteArray(Charsets.US_ASCII)
         synchronized(writeLock) {
             val port = serialPort ?: return
@@ -235,7 +266,6 @@ class ArduinoUsbController(
     }
 
     private fun parseLine(line: String) {
-        // Format dari mikroskop_nano.ino: T,V:4.28,Z:120,F:-35,ST:IDLE
         if (!line.startsWith("T,")) return
         var v = currentTelemetry.voltage
         var z = currentTelemetry.zoomPos
@@ -253,6 +283,7 @@ class ArduinoUsbController(
         publishState(
             ArduinoTelemetry(
                 connected = true,
+                chipName = currentTelemetry.chipName,
                 voltage = v,
                 zoomPos = z,
                 focusPos = f,

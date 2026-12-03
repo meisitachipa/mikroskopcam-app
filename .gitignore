@@ -2,6 +2,7 @@ android-app/.gradle/
 android-app/local.properties
 android-app/build/
 android-app/app/build/
+android-app/app/.cxx/
 android-app/.idea/
 *.iml
 *.apk

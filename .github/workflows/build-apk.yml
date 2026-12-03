@@ -18,11 +18,12 @@ jobs:
           curl -fsSL https://raw.githubusercontent.com/arduino/arduino-cli/master/install.sh | BINDIR=/usr/local/bin sh
           arduino-cli core update-index
           arduino-cli core install arduino:avr
-          mkdir -p dist
+          mkdir -p dist android-app/app/src/main/assets
           arduino-cli compile --fqbn arduino:avr:nano --warnings all \
             --output-dir dist/arduino \
             arduino/mikroskop_nano/mikroskop_nano.ino
           cp dist/arduino/mikroskop_nano.ino.hex dist/mikroskop_nano.hex
+          cp dist/mikroskop_nano.hex android-app/app/src/main/assets/mikroskop_nano.hex
           ls -lh dist/mikroskop_nano.hex
 
       - name: Set up JDK 17
@@ -36,19 +37,20 @@ jobs:
         with:
           gradle-version: '8.11.1'
 
-      - name: Build Release APK (Android 5 - 16)
+      - name: Build Release APK (Android 5 - 16 + Native UVC 16KB Page Size)
         working-directory: android-app
         run: gradle assembleRelease --stacktrace
 
       - name: Prepare Artifacts
         run: |
-          cp android-app/app/build/outputs/apk/release/app-release.apk dist/MikroskopCam-v1.1.2.apk
+          cp android-app/app/build/outputs/apk/release/app-release.apk dist/MikroskopCam-v1.2.0.apk
+          ls -lh dist/MikroskopCam-v1.2.0.apk
 
       - name: Upload MikroskopCam APK & Arduino HEX
         uses: actions/upload-artifact@v4
         with:
           name: MikroskopCam-Bundle
           path: |
-            dist/MikroskopCam-v1.1.2.apk
+            dist/MikroskopCam-v1.2.0.apk
             dist/mikroskop_nano.hex
           retention-days: 30

@@ -1,13 +1,14 @@
 package com.mikroskopcam.app
 
+import android.graphics.Bitmap
 import android.media.Image
 import android.os.Handler
 import android.os.Looper
 
 /**
  * Contrast-Detection Autofocus (CDAF) satu kali ketuk (One-Shot Tap-to-Focus).
- * Mengukur ketajaman langsung dari Y-plane frame Camera2 dan menggerakkan
- * motor Fokus Arduino Nano hingga puncak ketajaman tertinggi, lalu mengunci (STOP).
+ * Mengukur ketajaman langsung dari frame Kamera USB (UVC Bitmap) maupun Y-plane Camera2
+ * dan menggerakkan motor Fokus Arduino Nano hingga puncak ketajaman tertinggi, lalu mengunci (STOP).
  */
 class ContrastAutofocus(
     private val sendFocusSteps: (Int) -> Unit,
@@ -46,6 +47,8 @@ class ContrastAutofocus(
     private val settleDelayMs = 175L
     private val maxIterations = 24
 
+    private var roiPixelBuf = IntArray(0)
+
     fun isRunning(): Boolean = phase != Phase.IDLE
 
     fun start(normX: Float, normY: Float) {
@@ -76,8 +79,22 @@ class ContrastAutofocus(
         if (phase == Phase.IDLE) return
         val now = System.currentTimeMillis()
         if (now < readyAtMs) return
-
         val score = computeSharpness(image, roiNormX, roiNormY)
+        processScore(score)
+    }
+
+    /**
+     * Dipanggil dari UvcCameraEngine di native stream thread saat UVC aktif.
+     */
+    fun onBitmapFrame(bitmap: Bitmap) {
+        if (phase == Phase.IDLE) return
+        val now = System.currentTimeMillis()
+        if (now < readyAtMs) return
+        val score = computeBitmapSharpness(bitmap, roiNormX, roiNormY)
+        processScore(score)
+    }
+
+    private fun processScore(score: Double) {
         iterations++
         if (iterations > maxIterations) {
             finishAtBest()
@@ -102,7 +119,6 @@ class ContrastAutofocus(
                     moveFocus(coarseStep)
                     phase = Phase.COARSE_SCAN
                 } else {
-                    // Arah pertama makin buram -> balik arah melewati titik awal
                     scanDir = -1
                     dropCount = 0
                     moveFocus(-coarseStep * 2)
@@ -119,7 +135,6 @@ class ContrastAutofocus(
                 } else {
                     dropCount++
                     if (dropCount >= 2 || score < bestScore * 0.94) {
-                        // Sudah melewati puncak tajam -> balik pelan untuk Fine Search
                         scanDir = -scanDir
                         dropCount = 0
                         moveFocus(scanDir * fineStep)
@@ -174,10 +189,6 @@ class ContrastAutofocus(
         }
     }
 
-    /**
-     * Hitung ketajaman (energi gradien + Laplacian sederhana) pada Y-plane di sekitar titik tap.
-     * Sangat ringan untuk CPU Android 5 hingga Android 16.
-     */
     private fun computeSharpness(image: Image, nx: Float, ny: Float): Double {
         val plane = image.planes[0]
         val buffer = plane.buffer
@@ -211,6 +222,58 @@ class ContrastAutofocus(
                 val py = buffer.get(nextRowOff + x * pixelStride).toInt() and 0xFF
                 val gx = px - p
                 val gy = py - p
+                sum += (gx * gx + gy * gy).toDouble()
+                count++
+                x += 2
+            }
+            y += 2
+        }
+        return if (count > 0) sum / count else 0.0
+    }
+
+    private fun computeBitmapSharpness(bitmap: Bitmap, nx: Float, ny: Float): Double {
+        val w = bitmap.width
+        val h = bitmap.height
+        if (w < 16 || h < 16 || bitmap.isRecycled) return 0.0
+
+        val roiW = (w * 0.26f).toInt().coerceIn(24, 220)
+        val roiH = (h * 0.26f).toInt().coerceIn(24, 220)
+        val cx = (w * nx).toInt()
+        val cy = (h * ny).toInt()
+        val startX = (cx - roiW / 2).coerceIn(0, (w - roiW).coerceAtLeast(0))
+        val startY = (cy - roiH / 2).coerceIn(0, (h - roiH).coerceAtLeast(0))
+        val actualW = roiW.coerceAtMost(w - startX)
+        val actualH = roiH.coerceAtMost(h - startY)
+        if (actualW < 8 || actualH < 8) return 0.0
+
+        val needed = actualW * actualH
+        if (roiPixelBuf.size < needed) {
+            roiPixelBuf = IntArray(needed)
+        }
+        try {
+            bitmap.getPixels(roiPixelBuf, 0, actualW, startX, startY, actualW, actualH)
+        } catch (_: Exception) {
+            return 0.0
+        }
+
+        var sum = 0.0
+        var count = 0
+        var y = 0
+        while (y < actualH - 2) {
+            val rowOff = y * actualW
+            val nextOff = (y + 1) * actualW
+            var x = 0
+            while (x < actualW - 2) {
+                val c0 = roiPixelBuf[rowOff + x]
+                val cx1 = roiPixelBuf[rowOff + x + 1]
+                val cy1 = roiPixelBuf[nextOff + x]
+
+                val l0 = (((c0 shr 16) and 0xFF) * 77 + ((c0 shr 8) and 0xFF) * 150 + (c0 and 0xFF) * 29) shr 8
+                val lx = (((cx1 shr 16) and 0xFF) * 77 + ((cx1 shr 8) and 0xFF) * 150 + (cx1 and 0xFF) * 29) shr 8
+                val ly = (((cy1 shr 16) and 0xFF) * 77 + ((cy1 shr 8) and 0xFF) * 150 + (cy1 and 0xFF) * 29) shr 8
+
+                val gx = lx - l0
+                val gy = ly - l0
                 sum += (gx * gx + gy * gy).toDouble()
                 count++
                 x += 2

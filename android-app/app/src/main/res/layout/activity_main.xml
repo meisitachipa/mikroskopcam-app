@@ -6,9 +6,22 @@
     android:layout_height="match_parent"
     android:background="#000000">
 
-    <!-- 100% Full-Screen Live Camera -->
+    <!-- 100% Full-Screen Live Camera (Internal HP Fallback) -->
     <TextureView
         android:id="@+id/cameraPreview"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent" />
+
+    <!-- 100% Full-Screen Live USB UVC Camera (Webcam Laptop Mugen / Mikroskop USB) -->
+    <TextureView
+        android:id="@+id/uvcPreview"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:visibility="gone" />
+
+    <!-- Transparent Full-Screen Gesture Surface -->
+    <View
+        android:id="@+id/touchOverlay"
         android:layout_width="match_parent"
         android:layout_height="match_parent" />
 
@@ -314,6 +327,43 @@
                         app:srcCompat="@drawable/ic_close"
                         android:contentDescription="Tutup" />
                 </FrameLayout>
+            </LinearLayout>
+
+            <!-- Camera Source Segmented Bar (UVC USB | Kamera HP) -->
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="34dp"
+                android:background="@drawable/bg_seg_container"
+                android:padding="3dp"
+                android:orientation="horizontal"
+                android:layout_marginBottom="7dp">
+
+                <TextView
+                    android:id="@+id/btnSrcUvc"
+                    android:layout_width="0dp"
+                    android:layout_height="match_parent"
+                    android:layout_weight="1"
+                    android:gravity="center"
+                    android:text="UVC USB"
+                    android:textSize="10.5sp"
+                    android:textStyle="bold"
+                    android:textColor="#94A3B8"
+                    android:clickable="true"
+                    android:focusable="true" />
+
+                <TextView
+                    android:id="@+id/btnSrcHp"
+                    android:layout_width="0dp"
+                    android:layout_height="match_parent"
+                    android:layout_weight="1"
+                    android:gravity="center"
+                    android:background="@drawable/bg_seg_active"
+                    android:text="Kamera HP"
+                    android:textSize="10.5sp"
+                    android:textStyle="bold"
+                    android:textColor="#E0F2FE"
+                    android:clickable="true"
+                    android:focusable="true" />
             </LinearLayout>
 
             <!-- Stepper: ZOOM -->
@@ -858,6 +908,34 @@
                     <ImageView android:layout_width="17dp" android:layout_height="17dp" app:srcCompat="@drawable/ic_eye" android:contentDescription="HUD" />
                     <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginTop="3dp" android:text="HUD" android:textSize="9.5sp" android:textStyle="bold" android:textColor="#E0F2FE" />
                 </LinearLayout>
+            </LinearLayout>
+
+            <!-- In-App Flash Firmware Arduino Nano V3 -->
+            <LinearLayout
+                android:id="@+id/btnFlashNano"
+                android:layout_width="match_parent"
+                android:layout_height="36dp"
+                android:background="@drawable/bg_tile"
+                android:gravity="center"
+                android:orientation="horizontal"
+                android:clickable="true"
+                android:focusable="true"
+                android:layout_marginBottom="6dp">
+                <ImageView
+                    android:layout_width="15dp"
+                    android:layout_height="15dp"
+                    android:layout_marginEnd="6dp"
+                    app:srcCompat="@drawable/ic_flash"
+                    android:contentDescription="Flash Nano" />
+                <TextView
+                    android:id="@+id/txtFlashNano"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="FLASH NANO (USB)"
+                    android:textSize="10.5sp"
+                    android:textStyle="bold"
+                    android:letterSpacing="0.05"
+                    android:textColor="#FDE047" />
             </LinearLayout>
 
             <!-- Bottom Row: Balik (1/3) | STOP (2/3) -->

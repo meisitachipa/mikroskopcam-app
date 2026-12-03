@@ -2,10 +2,12 @@ package com.mikroskopcam.app
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Color
+import android.hardware.usb.UsbManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -16,6 +18,7 @@ import android.view.View
 import android.view.WindowManager
 import android.widget.SeekBar
 import android.widget.Toast
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
@@ -37,16 +40,19 @@ class MainActivity : AppCompatActivity() {
     private lateinit var usbController: ArduinoUsbController
     private lateinit var batteryMonitor: BatteryMonitor
     private lateinit var cameraController: MicroscopeCameraController
+    private lateinit var uvcEngine: UvcCameraEngine
     private lateinit var autofocus: ContrastAutofocus
     private lateinit var scaleDetector: ScaleGestureDetector
 
     private val mainHandler = Handler(Looper.getMainLooper())
 
     private var latestTelemetry = ArduinoTelemetry()
+    private var uvcStatus = UvcStatus()
     private var isLocked = false
     private var isHudVisible = true
     private var isGridVisible = false
     private var isInverted = false
+    private var isFrozenState = false
     private var speedZoom = 55
     private var speedFocus = 45
     private var currentDriveMode = 1
@@ -54,6 +60,7 @@ class MainActivity : AppCompatActivity() {
     private var isRightSidebarOpen = false
     private var isLeftZoomOpen = false
     private var usbZoomBarSteps = 0
+    private var digitalZoomFrac = 0f
     private var lastUsbBarCmdMs = 0L
 
     // Gesture tracking
@@ -82,7 +89,7 @@ class MainActivity : AppCompatActivity() {
 
     private val recTimerRunnable = object : Runnable {
         override fun run() {
-            if (cameraController.isRecording) {
+            if (isAnyRecording()) {
                 recSeconds++
                 val mm = recSeconds / 60
                 val ss = recSeconds % 60
@@ -92,10 +99,13 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun isAnyRecording(): Boolean =
+        (::uvcEngine.isInitialized && uvcEngine.isRecording) ||
+            (::cameraController.isInitialized && cameraController.isRecording)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        // Fullscreen + Layar selalu menyala saat servis HP + Support notch (Android 9-16)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             window.attributes = window.attributes.apply {
@@ -113,7 +123,6 @@ class MainActivity : AppCompatActivity() {
         usbController = ArduinoUsbController(
             context = this,
             onConnectedReady = {
-                // Sinkronkan semua pengaturan aktif di aplikasi begitu Nano selesai boot
                 usbController.sendSpeedZoom(speedZoom)
                 usbController.sendSpeedFocus(speedFocus)
                 usbController.sendDriveMode(currentDriveMode)
@@ -153,10 +162,29 @@ class MainActivity : AppCompatActivity() {
             onError = { msg -> showCenterToast(msg) }
         )
 
+        uvcEngine = UvcCameraEngine(
+            context = this,
+            textureView = binding.uvcPreview,
+            onAfBitmap = { bmp -> autofocus.onBitmapFrame(bmp) },
+            onStatusChanged = { st -> onUvcStateUpdated(st) },
+            onMessage = { msg -> showCenterToast(msg) }
+        )
+
         setupGestures()
         setupLeftZoomPanel()
         setupSidebarControls()
         ensurePermissionsAndStart()
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (intent.action == UsbManager.ACTION_USB_DEVICE_ATTACHED) {
+            usbController.scanAndConnect()
+            if (hasCameraPermission()) {
+                uvcEngine.scanAndConnect(showFeedbackIfMissing = false)
+            }
+        }
     }
 
     override fun onResume() {
@@ -166,7 +194,7 @@ class MainActivity : AppCompatActivity() {
         mainHandler.removeCallbacks(hudRefreshRunnable)
         mainHandler.post(hudRefreshRunnable)
         if (hasCameraPermission()) {
-            cameraController.start()
+            startActiveVideoSource()
         }
     }
 
@@ -174,12 +202,54 @@ class MainActivity : AppCompatActivity() {
         mainHandler.removeCallbacks(hudRefreshRunnable)
         mainHandler.removeCallbacks(recTimerRunnable)
         autofocus.cancel()
-        if (cameraController.isRecording) {
+        if (isAnyRecording()) {
             stopVideoRecording()
         }
+        uvcEngine.stop()
         cameraController.stop()
         usbController.stop()
         super.onPause()
+    }
+
+    private fun startActiveVideoSource() {
+        uvcEngine.start()
+        if (!uvcEngine.isStreaming) {
+            binding.uvcPreview.visibility = View.GONE
+            binding.cameraPreview.visibility = View.VISIBLE
+            cameraController.start()
+            updateCameraSourceButtons(uvcActive = false)
+        }
+    }
+
+    private fun onUvcStateUpdated(status: UvcStatus) {
+        if (isAnyRecording()) {
+            stopVideoRecording()
+        }
+        uvcStatus = status
+        if (status.streaming) {
+            cameraController.stop()
+            binding.cameraPreview.visibility = View.GONE
+            binding.uvcPreview.visibility = View.VISIBLE
+            uvcEngine.isFrozen = isFrozenState
+            uvcEngine.setZoomFraction(digitalZoomFrac)
+            updateCameraSourceButtons(uvcActive = true)
+        } else {
+            binding.uvcPreview.visibility = View.GONE
+            binding.cameraPreview.visibility = View.VISIBLE
+            if (hasCameraPermission()) {
+                cameraController.start()
+                cameraController.setFrozen(isFrozenState)
+            }
+            updateCameraSourceButtons(uvcActive = false)
+        }
+        updateHudBar()
+    }
+
+    private fun updateCameraSourceButtons(uvcActive: Boolean) {
+        binding.btnSrcUvc.setBackgroundResource(if (uvcActive) R.drawable.bg_seg_active else 0)
+        binding.btnSrcUvc.setTextColor(Color.parseColor(if (uvcActive) "#E0F2FE" else "#94A3B8"))
+        binding.btnSrcHp.setBackgroundResource(if (!uvcActive) R.drawable.bg_seg_active else 0)
+        binding.btnSrcHp.setTextColor(Color.parseColor(if (!uvcActive) "#E0F2FE" else "#94A3B8"))
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -190,7 +260,11 @@ class MainActivity : AppCompatActivity() {
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         applyImmersiveFullscreen()
-        cameraController.onDisplayConfigurationChanged()
+        if (uvcStatus.streaming) {
+            uvcEngine.configureTransform(binding.uvcPreview.width, binding.uvcPreview.height)
+        } else {
+            cameraController.onDisplayConfigurationChanged()
+        }
     }
 
     private fun applyImmersiveFullscreen() {
@@ -202,7 +276,6 @@ class MainActivity : AppCompatActivity() {
 
     private fun requiredPermissions(): Array<String> {
         val list = mutableListOf(Manifest.permission.CAMERA)
-        // Android 5 - 9 (API 21 - 28) butuh WRITE_EXTERNAL_STORAGE untuk simpan ke Galeri
         if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.P) {
             list.add(Manifest.permission.WRITE_EXTERNAL_STORAGE)
         }
@@ -218,7 +291,7 @@ class MainActivity : AppCompatActivity() {
             ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
         }
         if (missing.isEmpty()) {
-            cameraController.start()
+            startActiveVideoSource()
         } else {
             ActivityCompat.requestPermissions(this, missing.toTypedArray(), REQ_PERMISSIONS)
         }
@@ -232,7 +305,7 @@ class MainActivity : AppCompatActivity() {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode == REQ_PERMISSIONS) {
             if (hasCameraPermission()) {
-                cameraController.start()
+                startActiveVideoSource()
             } else {
                 Toast.makeText(this, "Izin kamera diperlukan untuk mikroskop", Toast.LENGTH_LONG).show()
             }
@@ -255,25 +328,40 @@ class MainActivity : AppCompatActivity() {
 
                 override fun onScale(detector: ScaleGestureDetector): Boolean {
                     if (isLocked) return false
-                    val now = System.currentTimeMillis()
-                    if (now - lastZoomCmdMs < 55L) return true
                     val factor = detector.scaleFactor
                     val delta = factor - 1.0f
-                    if (abs(delta) > 0.012f) {
-                        lastZoomCmdMs = now
-                        val sens = 110f + speedZoom * 2.2f
-                        val steps = (delta * sens).roundToInt()
-                        if (steps != 0) {
-                            usbController.sendZoom(steps)
-                            showCenterToast(if (steps > 0) "ZOOM +" else "ZOOM −")
+
+                    if (usbController.isConnected()) {
+                        val now = System.currentTimeMillis()
+                        if (now - lastZoomCmdMs < 55L) return true
+                        if (abs(delta) > 0.012f) {
+                            lastZoomCmdMs = now
+                            val sens = 110f + speedZoom * 2.2f
+                            val steps = (delta * sens).roundToInt()
+                            if (steps != 0) {
+                                usbController.sendZoom(steps)
+                                showCenterToast(if (steps > 0) "ZOOM +" else "ZOOM −")
+                            }
                         }
+                    } else if (abs(delta) > 0.004f) {
+                        // Saat Nano belum terhubung, cubit 2 jari memperbesar gambar live secara halus
+                        digitalZoomFrac = (digitalZoomFrac + delta * 0.45f).coerceIn(0f, 1f)
+                        val z = if (uvcStatus.streaming) {
+                            uvcEngine.setZoomFraction(digitalZoomFrac)
+                        } else {
+                            cameraController.setCameraZoomFraction(digitalZoomFrac)
+                        }
+                        binding.barZoomHp.setProgressSilently(digitalZoomFrac)
+                        binding.barZoomHp.valueLabel = String.format(Locale.US, "%.1fx", z)
+                        showCenterToast(String.format(Locale.US, "ZOOM %.1fx", z))
+                        updateHudBar()
                     }
                     return true
                 }
             }
         )
 
-        binding.cameraPreview.setOnTouchListener { _, event ->
+        binding.touchOverlay.setOnTouchListener { _, event ->
             if (isLocked) {
                 if (event.actionMasked == MotionEvent.ACTION_DOWN) {
                     showCenterToast("LOCKED")
@@ -317,8 +405,8 @@ class MainActivity : AppCompatActivity() {
                                     if (usbController.isConnected()) {
                                         usbController.sendFocus(steps)
                                         showCenterToast(if (steps > 0) "FOKUS +" else "FOKUS −")
-                                    } else {
-                                        val deltaFrac = (stepDx / binding.cameraPreview.width.coerceAtLeast(300)) * 1.4f
+                                    } else if (!uvcStatus.streaming) {
+                                        val deltaFrac = (stepDx / binding.touchOverlay.width.coerceAtLeast(300)) * 1.4f
                                         if (cameraController.adjustPhoneManualFocus(deltaFrac)) {
                                             val pct = (cameraController.phoneFocusFraction * 100f).roundToInt()
                                             showCenterToast("FOKUS HP $pct%")
@@ -341,14 +429,13 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun triggerTapToFocus(x: Float, y: Float) {
-        if (cameraController.isFrozen) return
+        if (isFrozenState) return
 
-        val viewW = binding.cameraPreview.width.coerceAtLeast(1)
-        val viewH = binding.cameraPreview.height.coerceAtLeast(1)
+        val viewW = binding.touchOverlay.width.coerceAtLeast(1)
+        val viewH = binding.touchOverlay.height.coerceAtLeast(1)
         val nx = (x / viewW).coerceIn(0.12f, 0.88f)
         val ny = (y / viewH).coerceIn(0.12f, 0.88f)
 
-        // Tampilkan kotak reticle AF di titik ketukan
         binding.focusReticleIcon.setImageResource(R.drawable.ic_focus_reticle)
         binding.focusReticleLabel.text = "AF"
         binding.focusReticleLabel.setTextColor(Color.parseColor("#7DD3FC"))
@@ -360,14 +447,18 @@ class MainActivity : AppCompatActivity() {
         mainHandler.removeCallbacks(focusHideRunnable)
 
         if (usbController.isConnected()) {
-            if (cameraController.isRecording) {
+            if (!uvcStatus.streaming && cameraController.isRecording) {
                 binding.focusReticleContainer.visibility = View.GONE
-                showCenterToast("AF USB MATI SAAT REKAM")
+                showCenterToast("AF MATI SAAT REKAM HP")
                 return
             }
             autofocus.start(nx, ny)
+        } else if (uvcStatus.streaming) {
+            binding.focusReticleIcon.setImageResource(R.drawable.ic_focus_reticle_locked)
+            binding.focusReticleLabel.text = "UVC"
+            binding.focusReticleLabel.setTextColor(Color.parseColor("#86EFAC"))
+            mainHandler.postDelayed(focusHideRunnable, 750L)
         } else {
-            // Tanpa USB Arduino -> jalankan One-Shot Tap-to-Focus asli kamera HP lalu kunci!
             cameraController.triggerPhoneTapToFocus(nx, ny) {
                 binding.focusReticleIcon.setImageResource(R.drawable.ic_focus_reticle_locked)
                 binding.focusReticleLabel.text = "OK"
@@ -378,15 +469,14 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // ==================== PANEL KIRI: 2 BAR VOLUME ZOOM (USB & HP) ====================
+    // ==================== PANEL KIRI: 2 BAR VOLUME ZOOM ====================
     private fun setupLeftZoomPanel() {
         binding.leftZoomTab.setOnClickListener { setLeftZoomOpen(true) }
         binding.btnCloseLeftZoom.setOnClickListener { setLeftZoomOpen(false) }
 
-        // Batang 1: Zoom Optik Lensa Handycam via USB Arduino (Biru Cyan)
         binding.barZoomUsb.apply {
             fillColor = Color.parseColor("#CC38BDF8")
-            bottomTitle = "USB"
+            bottomTitle = "LENSA"
             valueLabel = "0%"
             setProgressSilently(0f)
             onProgressChanged = { prog, fromUser ->
@@ -407,15 +497,19 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        // Batang 2: Zoom Kamera HP Asli via Camera2 SCALER_CROP_REGION (Hijau)
         binding.barZoomHp.apply {
             fillColor = Color.parseColor("#CC4ADE80")
-            bottomTitle = "HP"
+            bottomTitle = "LAYAR"
             valueLabel = "1.0x"
             setProgressSilently(0f)
             onProgressChanged = { prog, fromUser ->
                 if (fromUser) {
-                    val z = cameraController.setCameraZoomFraction(prog)
+                    digitalZoomFrac = prog
+                    val z = if (uvcStatus.streaming) {
+                        uvcEngine.setZoomFraction(prog)
+                    } else {
+                        cameraController.setCameraZoomFraction(prog)
+                    }
                     valueLabel = String.format(Locale.US, "%.1fx", z)
                     updateHudBar()
                 }
@@ -432,7 +526,21 @@ class MainActivity : AppCompatActivity() {
             if (isLeftZoomOpen) setLeftZoomOpen(false)
         }
 
-        // Stepper fine buttons
+        // Pilihan sumber kamera: UVC USB vs Kamera HP
+        binding.btnSrcUvc.setOnClickListener {
+            uvcEngine.preferInternalCamera = false
+            uvcEngine.scanAndConnect(showFeedbackIfMissing = true)
+        }
+        binding.btnSrcHp.setOnClickListener {
+            if (uvcStatus.streaming) {
+                uvcEngine.switchToInternalCamera()
+                showCenterToast("KAMERA HP")
+            } else {
+                updateCameraSourceButtons(uvcActive = false)
+                showCenterToast("KAMERA HP AKTIF")
+            }
+        }
+
         binding.btnZoomIn.setOnClickListener {
             usbController.sendZoom(25)
             showCenterToast("ZOOM +")
@@ -446,7 +554,7 @@ class MainActivity : AppCompatActivity() {
             if (usbController.isConnected()) {
                 usbController.sendFocus(10)
                 showCenterToast("FOKUS +")
-            } else if (cameraController.adjustPhoneManualFocus(0.06f)) {
+            } else if (!uvcStatus.streaming && cameraController.adjustPhoneManualFocus(0.06f)) {
                 val pct = (cameraController.phoneFocusFraction * 100f).roundToInt()
                 showCenterToast("FOKUS HP $pct%")
             }
@@ -456,7 +564,7 @@ class MainActivity : AppCompatActivity() {
             if (usbController.isConnected()) {
                 usbController.sendFocus(-10)
                 showCenterToast("FOKUS −")
-            } else if (cameraController.adjustPhoneManualFocus(-0.06f)) {
+            } else if (!uvcStatus.streaming && cameraController.adjustPhoneManualFocus(-0.06f)) {
                 val pct = (cameraController.phoneFocusFraction * 100f).roundToInt()
                 showCenterToast("FOKUS HP $pct%")
             }
@@ -464,26 +572,31 @@ class MainActivity : AppCompatActivity() {
 
         binding.btnAfNow.setOnClickListener {
             setSidebarOpen(false)
-            triggerTapToFocus(binding.cameraPreview.width / 2f, binding.cameraPreview.height / 2f)
+            triggerTapToFocus(binding.touchOverlay.width / 2f, binding.touchOverlay.height / 2f)
         }
 
-        // Foto & Rekam ke Galeri
+        // Foto & Rekam ke Galeri (otomatis mengikuti sumber aktif UVC / Kamera HP)
         binding.btnSnap.setOnClickListener {
             setSidebarOpen(false)
-            cameraController.capturePhoto { ok ->
-                showCenterToast(if (ok) "FOTO → GALERI" else "GAGAL SIMPAN FOTO")
+            if (uvcStatus.streaming) {
+                uvcEngine.capturePhoto { ok ->
+                    showCenterToast(if (ok) "FOTO USB → GALERI" else "GAGAL SIMPAN FOTO")
+                }
+            } else {
+                cameraController.capturePhoto { ok ->
+                    showCenterToast(if (ok) "FOTO → GALERI" else "GAGAL SIMPAN FOTO")
+                }
             }
         }
 
         binding.btnRec.setOnClickListener {
-            if (!cameraController.isRecording) {
+            if (!isAnyRecording()) {
                 startVideoRecording()
             } else {
                 stopVideoRecording()
             }
         }
 
-        // Sliders (Speed Zoom, Speed Focus, Exposure)
         binding.seekSpeedZoom.setOnSeekBarChangeListener(simpleSeek { p ->
             speedZoom = p + 1
             binding.valSpeedZoom.text = "$speedZoom%"
@@ -498,9 +611,9 @@ class MainActivity : AppCompatActivity() {
             val pct = 50 + p
             binding.valExposure.text = "$pct%"
             cameraController.setExposurePercent(pct)
+            uvcEngine.setExposurePercent(pct)
         })
 
-        // Drive Modes (0=Hemat, 1=Halus, 2=Kuat)
         val modeViews = listOf(binding.btnMode0, binding.btnMode1, binding.btnMode2)
         modeViews.forEachIndexed { idx, tv ->
             tv.setOnClickListener {
@@ -514,7 +627,6 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        // Screen Orientation (Auto / Portrait / Landscape)
         val orientViews = listOf(binding.btnOrientAuto, binding.btnOrientP, binding.btnOrientL)
         fun selectOrient(index: Int, orientation: Int, label: String) {
             orientViews.forEachIndexed { i, v ->
@@ -533,7 +645,6 @@ class MainActivity : AppCompatActivity() {
             selectOrient(2, ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE, "LANDSCAPE")
         }
 
-        // Icon Tiles
         binding.btnLock.setOnClickListener {
             isLocked = !isLocked
             binding.btnLock.setBackgroundResource(
@@ -544,22 +655,31 @@ class MainActivity : AppCompatActivity() {
         }
 
         binding.btnFreeze.setOnClickListener {
-            val freeze = !cameraController.isFrozen
-            cameraController.setFrozen(freeze)
+            isFrozenState = !isFrozenState
+            cameraController.setFrozen(isFrozenState)
+            uvcEngine.isFrozen = isFrozenState
             binding.btnFreeze.setBackgroundResource(
-                if (freeze) R.drawable.bg_tile_active else R.drawable.bg_tile
+                if (isFrozenState) R.drawable.bg_tile_active else R.drawable.bg_tile
             )
-            binding.badgeFreeze.visibility = if (freeze) View.VISIBLE else View.GONE
-            showCenterToast(if (freeze) "FREEZE" else "LIVE")
+            binding.badgeFreeze.visibility = if (isFrozenState) View.VISIBLE else View.GONE
+            showCenterToast(if (isFrozenState) "FREEZE" else "LIVE")
         }
 
         binding.btnRotate.setOnClickListener {
-            val deg = cameraController.rotate90()
+            val deg = if (uvcStatus.streaming) {
+                uvcEngine.rotate90()
+            } else {
+                cameraController.rotate90()
+            }
             showCenterToast("${deg}°")
         }
 
         binding.btnMirror.setOnClickListener {
-            val mir = cameraController.toggleMirror()
+            val mir = if (uvcStatus.streaming) {
+                uvcEngine.toggleMirror()
+            } else {
+                cameraController.toggleMirror()
+            }
             binding.btnMirror.setBackgroundResource(
                 if (mir) R.drawable.bg_tile_active else R.drawable.bg_tile
             )
@@ -582,6 +702,32 @@ class MainActivity : AppCompatActivity() {
             )
         }
 
+        // In-App Flash Arduino Nano V3 via USB OTG
+        binding.btnFlashNano.setOnClickListener {
+            if (ArduinoNanoFlasher.isFlashing) return@setOnClickListener
+            AlertDialog.Builder(this)
+                .setTitle("Flash Firmware Arduino Nano")
+                .setMessage("Isi ulang firmware MikroskopCam v1.2 ke Arduino Nano melalui USB OTG sekarang?")
+                .setPositiveButton("Flash Sekarang") { _, _ ->
+                    setSidebarOpen(false)
+                    binding.txtFlashNano.text = "FLASHING..."
+                    ArduinoNanoFlasher.flashFromAssets(
+                        context = this,
+                        usbController = usbController,
+                        onProgress = { statusMsg ->
+                            binding.txtFlashNano.text = statusMsg
+                            showCenterToast(statusMsg)
+                        },
+                        onDone = { _, msg ->
+                            binding.txtFlashNano.text = "FLASH NANO (USB)"
+                            showCenterToast(msg)
+                        }
+                    )
+                }
+                .setNegativeButton("Batal", null)
+                .show()
+        }
+
         binding.btnInvert.setOnClickListener {
             isInverted = !isInverted
             usbController.sendInvertZoom(isInverted)
@@ -602,7 +748,7 @@ class MainActivity : AppCompatActivity() {
     private fun startVideoRecording() {
         autofocus.cancel()
         setSidebarOpen(false)
-        cameraController.startRecording { started ->
+        val onStarted: (Boolean) -> Unit = { started ->
             if (started) {
                 recSeconds = 0
                 binding.btnRec.setBackgroundResource(R.drawable.bg_rec_active)
@@ -616,11 +762,21 @@ class MainActivity : AppCompatActivity() {
                 showCenterToast("GAGAL REKAM VIDEO")
             }
         }
+
+        if (uvcStatus.streaming) {
+            uvcEngine.startRecording(onStarted)
+        } else {
+            cameraController.startRecording(onStarted)
+        }
     }
 
     private fun stopVideoRecording() {
         mainHandler.removeCallbacks(recTimerRunnable)
-        val saved = cameraController.stopRecording(save = true)
+        val saved = if (uvcEngine.isRecording) {
+            uvcEngine.stopRecording(save = true)
+        } else {
+            cameraController.stopRecording(save = true)
+        }
         binding.btnRec.setBackgroundResource(R.drawable.bg_tile)
         binding.txtRecBtn.text = "REKAM"
         binding.badgeRec.visibility = View.GONE
@@ -670,25 +826,35 @@ class MainActivity : AppCompatActivity() {
     // ==================== TRANSPARENT TOP HUD ====================
     private fun updateHudBar() {
         val batt = batteryMonitor.read()
-        val usbTxt = if (latestTelemetry.connected) "USB:OK" else "USB:OFF"
-        val motorV = latestTelemetry.voltage?.let { String.format(Locale.US, "%.2fV", it) } ?: "--V"
-        val motorSt = if (latestTelemetry.connected) latestTelemetry.motorState else "OFF"
+        val camTxt = if (uvcStatus.streaming) {
+            "CAM:UVC ${uvcStatus.width}x${uvcStatus.height}"
+        } else {
+            "CAM:HP"
+        }
+        val nanoPart = if (latestTelemetry.connected) {
+            val chip = latestTelemetry.chipName.ifEmpty { "OK" }
+            val motorV = latestTelemetry.voltage?.let { String.format(Locale.US, "%.2fV", it) } ?: "--V"
+            "NANO:$chip $motorV ${latestTelemetry.motorState}"
+        } else {
+            "NANO:OFF"
+        }
         val hpV = String.format(Locale.US, "%.2fV", batt.voltageV)
         val hpMa = batt.currentMa?.let { "${it}mA" } ?: "--mA"
         val hpTemp = String.format(Locale.US, "%.0f°C", batt.tempC)
         val zPos = latestTelemetry.zoomPos
         val fPos = latestTelemetry.focusPos
-        val camZ = String.format(Locale.US, "%.1fx", cameraController.cameraZoomFactor)
+        val activeZ = if (uvcStatus.streaming) uvcEngine.zoomFactor else cameraController.cameraZoomFactor
+        val camZ = String.format(Locale.US, "%.1fx", activeZ)
 
         binding.hudText.text =
-            "$usbTxt │ $motorV $motorSt │ HP $hpV $hpMa $hpTemp ${batt.percent}% │ Z:$zPos ($camZ) F:$fPos"
+            "$camTxt │ $nanoPart │ HP $hpV $hpMa $hpTemp ${batt.percent}% │ Z:$zPos ($camZ) F:$fPos"
     }
 
     private fun showCenterToast(msg: String) {
         binding.gestureToast.text = msg
         binding.gestureToast.visibility = View.VISIBLE
         mainHandler.removeCallbacks(toastHideRunnable)
-        mainHandler.postDelayed(toastHideRunnable, 900L)
+        mainHandler.postDelayed(toastHideRunnable, 1100L)
     }
 
     private fun simpleSeek(onChange: (Int) -> Unit) = object : SeekBar.OnSeekBarChangeListener {

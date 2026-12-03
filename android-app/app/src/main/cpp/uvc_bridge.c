@@ -1,0 +1,677 @@
+#include <jni.h>
+#include <android/log.h>
+#include <linux/usbdevice_fs.h>
+#include <sys/ioctl.h>
+#include <errno.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#define LOG_TAG "MikroskopUVC"
+#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
+#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
+
+#define NUM_ISO_URBS 12
+#define NUM_BULK_URBS 4
+#define MAX_URBS 12
+#define MAX_URB_BYTES 16384
+
+#define FMT_MJPEG 0
+#define FMT_YUY2  1
+#define FMT_NV12  2
+#define FMT_UYVY  3
+
+/* Standard ISO/IEC 10918-1 Annex K Huffman Table (420 bytes) for MJPEG frames without DHT */
+static const uint8_t STD_MJPEG_DHT[420] = {
+    0xFF, 0xC4, 0x01, 0xA2,
+    0x00, 0x00, 0x01, 0x05, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B,
+    0x01, 0x00, 0x03, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B,
+    0x10, 0x00, 0x02, 0x01, 0x03, 0x03, 0x02, 0x04, 0x03, 0x05, 0x05, 0x04, 0x04, 0x00, 0x00, 0x01, 0x7D,
+    0x01, 0x02, 0x03, 0x00, 0x04, 0x11, 0x05, 0x12, 0x21, 0x31, 0x41, 0x06, 0x13, 0x51, 0x61, 0x07,
+    0x22, 0x71, 0x14, 0x32, 0x81, 0x91, 0xA1, 0x08, 0x23, 0x42, 0xB1, 0xC1, 0x15, 0x52, 0xD1, 0xF0,
+    0x24, 0x33, 0x62, 0x72, 0x82, 0x09, 0x0A, 0x16, 0x17, 0x18, 0x19, 0x1A, 0x25, 0x26, 0x27, 0x28,
+    0x29, 0x2A, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3A, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49,
+    0x4A, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5A, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69,
+    0x6A, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7A, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89,
+    0x8A, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99, 0x9A, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7,
+    0xA8, 0xA9, 0xAA, 0xB2, 0xB3, 0xB4, 0xB5, 0xB6, 0xB7, 0xB8, 0xB9, 0xBA, 0xC2, 0xC3, 0xC4, 0xC5,
+    0xC6, 0xC7, 0xC8, 0xC9, 0xCA, 0xD2, 0xD3, 0xD4, 0xD5, 0xD6, 0xD7, 0xD8, 0xD9, 0xDA, 0xE1, 0xE2,
+    0xE3, 0xE4, 0xE5, 0xE6, 0xE7, 0xE8, 0xE9, 0xEA, 0xF1, 0xF2, 0xF3, 0xF4, 0xF5, 0xF6, 0xF7, 0xF8,
+    0xF9, 0xFA,
+    0x11, 0x00, 0x02, 0x01, 0x02, 0x04, 0x04, 0x03, 0x04, 0x07, 0x05, 0x04, 0x04, 0x00, 0x01, 0x02, 0x77,
+    0x00, 0x01, 0x02, 0x03, 0x11, 0x04, 0x05, 0x21, 0x31, 0x06, 0x12, 0x41, 0x51, 0x07, 0x61, 0x71,
+    0x13, 0x22, 0x32, 0x81, 0x08, 0x14, 0x42, 0x91, 0xA1, 0xB1, 0xC1, 0x09, 0x23, 0x33, 0x52, 0xF0,
+    0x15, 0x62, 0x72, 0xD1, 0x0A, 0x16, 0x24, 0x34, 0xE1, 0x25, 0xF1, 0x17, 0x18, 0x19, 0x1A, 0x26,
+    0x27, 0x28, 0x29, 0x2A, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3A, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48,
+    0x49, 0x4A, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5A, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68,
+    0x69, 0x6A, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7A, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87,
+    0x88, 0x89, 0x8A, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99, 0x9A, 0xA2, 0xA3, 0xA4, 0xA5,
+    0xA6, 0xA7, 0xA8, 0xA9, 0xAA, 0xB2, 0xB3, 0xB4, 0xB5, 0xB6, 0xB7, 0xB8, 0xB9, 0xBA, 0xC2, 0xC3,
+    0xC4, 0xC5, 0xC6, 0xC7, 0xC8, 0xC9, 0xCA, 0xD2, 0xD3, 0xD4, 0xD5, 0xD6, 0xD7, 0xD8, 0xD9, 0xDA,
+    0xE2, 0xE3, 0xE4, 0xE5, 0xE6, 0xE7, 0xE8, 0xE9, 0xEA, 0xF2, 0xF3, 0xF4, 0xF5, 0xF6, 0xF7, 0xF8,
+    0xF9, 0xFA
+};
+
+typedef struct {
+    JavaVM *jvm;
+    volatile int running;
+    int fd;
+    int vs_intf;
+    int is_bulk;
+    int format_type;
+    int width;
+    int height;
+    int num_urbs;
+    struct usbdevfs_urb *urbs[MAX_URBS];
+    uint8_t *urb_bufs[MAX_URBS];
+    uint8_t *raw_frame;
+    size_t raw_cap;
+    uint8_t *out_ptr;
+    size_t out_cap;
+    jobject out_buf_ref;
+    jobject listener_ref;
+    jmethodID mid_on_frame;
+    jmethodID mid_on_disconnected;
+    pthread_t thread;
+    int thread_started;
+} UvcStreamCtx;
+
+static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
+static UvcStreamCtx *g_ctx = NULL;
+
+static inline uint8_t clamp_u8(int v) {
+    if (v < 0) return 0;
+    if (v > 255) return 255;
+    return (uint8_t)v;
+}
+
+static void convert_yuy2_to_rgba(const uint8_t *src, size_t src_len, uint8_t *dst, int width, int height, int is_uyvy) {
+    size_t total_pairs = (size_t)(width * height) / 2;
+    size_t avail_pairs = src_len / 4;
+    size_t pairs = avail_pairs < total_pairs ? avail_pairs : total_pairs;
+
+    const uint8_t *s = src;
+    uint8_t *d = dst;
+    for (size_t i = 0; i < pairs; i++) {
+        int y0, u, y1, v;
+        if (is_uyvy) {
+            u  = (int)s[0] - 128;
+            y0 = (int)s[1];
+            v  = (int)s[2] - 128;
+            y1 = (int)s[3];
+        } else {
+            y0 = (int)s[0];
+            u  = (int)s[1] - 128;
+            y1 = (int)s[2];
+            v  = (int)s[3] - 128;
+        }
+        s += 4;
+
+        int r_uv = (359 * v) >> 8;
+        int g_uv = (88 * u + 183 * v) >> 8;
+        int b_uv = (454 * u) >> 8;
+
+        d[0] = clamp_u8(y0 + r_uv);
+        d[1] = clamp_u8(y0 - g_uv);
+        d[2] = clamp_u8(y0 + b_uv);
+        d[3] = 255;
+
+        d[4] = clamp_u8(y1 + r_uv);
+        d[5] = clamp_u8(y1 - g_uv);
+        d[6] = clamp_u8(y1 + b_uv);
+        d[7] = 255;
+        d += 8;
+    }
+}
+
+static void convert_nv12_to_rgba(const uint8_t *src, size_t src_len, uint8_t *dst, int width, int height) {
+    size_t y_size = (size_t)width * (size_t)height;
+    if (src_len < y_size + y_size / 2) return;
+    const uint8_t *y_plane = src;
+    const uint8_t *uv_plane = src + y_size;
+
+    for (int row = 0; row < height; row++) {
+        const uint8_t *y_row = y_plane + row * width;
+        const uint8_t *uv_row = uv_plane + (row / 2) * width;
+        uint8_t *d_row = dst + (row * width) * 4;
+        for (int col = 0; col < width; col += 2) {
+            int y0 = (int)y_row[col];
+            int y1 = (int)y_row[col + 1];
+            int u  = (int)uv_row[col] - 128;
+            int v  = (int)uv_row[col + 1] - 128;
+
+            int r_uv = (359 * v) >> 8;
+            int g_uv = (88 * u + 183 * v) >> 8;
+            int b_uv = (454 * u) >> 8;
+
+            d_row[0] = clamp_u8(y0 + r_uv);
+            d_row[1] = clamp_u8(y0 - g_uv);
+            d_row[2] = clamp_u8(y0 + b_uv);
+            d_row[3] = 255;
+
+            d_row[4] = clamp_u8(y1 + r_uv);
+            d_row[5] = clamp_u8(y1 - g_uv);
+            d_row[6] = clamp_u8(y1 + b_uv);
+            d_row[7] = 255;
+            d_row += 8;
+        }
+    }
+}
+
+static size_t prepare_mjpeg_frame(const uint8_t *src, size_t len, uint8_t *dst, size_t dst_cap) {
+    if (len < 64) return 0;
+    /* Locate SOI (0xFF 0xD8) near beginning */
+    size_t soi = 0;
+    int found_soi = 0;
+    size_t search_lim = len < 128 ? len - 1 : 128;
+    for (size_t i = 0; i < search_lim; i++) {
+        if (src[i] == 0xFF && src[i + 1] == 0xD8) {
+            soi = i;
+            found_soi = 1;
+            break;
+        }
+    }
+    if (!found_soi) return 0;
+
+    const uint8_t *jpg = src + soi;
+    size_t jpg_len = len - soi;
+
+    /* Check if DHT (0xFF 0xC4) exists before SOS (0xFF 0xDA) */
+    int has_dht = 0;
+    size_t sos_pos = 0;
+    int found_sos = 0;
+    size_t idx = 2;
+    while (idx + 3 < jpg_len) {
+        if (jpg[idx] != 0xFF) {
+            idx++;
+            continue;
+        }
+        uint8_t marker = jpg[idx + 1];
+        if (marker == 0xFF) {
+            idx++;
+            continue;
+        }
+        if (marker == 0xD8 || marker == 0x00 || (marker >= 0xD0 && marker <= 0xD7)) {
+            idx += 2;
+            continue;
+        }
+        if (marker == 0xD9) break;
+        if (marker == 0xC4) {
+            has_dht = 1;
+        }
+        if (marker == 0xDA) {
+            sos_pos = idx;
+            found_sos = 1;
+            break;
+        }
+        size_t seg_len = ((size_t)jpg[idx + 2] << 8) | (size_t)jpg[idx + 3];
+        if (seg_len < 2) break;
+        idx += 2 + seg_len;
+    }
+
+    if (!found_sos) return 0;
+
+    if (has_dht) {
+        if (jpg_len > dst_cap) return 0;
+        memcpy(dst, jpg, jpg_len);
+        return jpg_len;
+    } else {
+        size_t total = jpg_len + sizeof(STD_MJPEG_DHT);
+        if (total > dst_cap) return 0;
+        memcpy(dst, jpg, sos_pos);
+        memcpy(dst + sos_pos, STD_MJPEG_DHT, sizeof(STD_MJPEG_DHT));
+        memcpy(dst + sos_pos + sizeof(STD_MJPEG_DHT), jpg + sos_pos, jpg_len - sos_pos);
+        return total;
+    }
+}
+
+static void deliver_frame(UvcStreamCtx *ctx, JNIEnv *env, size_t frame_len) {
+    if (!ctx->running || frame_len == 0) return;
+
+    if (ctx->format_type == FMT_MJPEG) {
+        size_t out_len = prepare_mjpeg_frame(ctx->raw_frame, frame_len, ctx->out_ptr, ctx->out_cap);
+        if (out_len > 0) {
+            (*env)->CallVoidMethod(env, ctx->listener_ref, ctx->mid_on_frame, (jint)FMT_MJPEG, (jint)out_len);
+            if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+        }
+    } else {
+        size_t expected = (ctx->format_type == FMT_NV12)
+            ? ((size_t)ctx->width * (size_t)ctx->height * 3) / 2
+            : ((size_t)ctx->width * (size_t)ctx->height * 2);
+        /* Require at least 80% of uncompressed frame so initial partial sync packet is skipped */
+        if (frame_len < (expected * 80) / 100) return;
+        size_t rgba_bytes = (size_t)ctx->width * (size_t)ctx->height * 4;
+        if (rgba_bytes > ctx->out_cap) return;
+
+        if (ctx->format_type == FMT_NV12) {
+            convert_nv12_to_rgba(ctx->raw_frame, frame_len, ctx->out_ptr, ctx->width, ctx->height);
+        } else {
+            convert_yuy2_to_rgba(ctx->raw_frame, frame_len, ctx->out_ptr, ctx->width, ctx->height,
+                                 ctx->format_type == FMT_UYVY ? 1 : 0);
+        }
+        (*env)->CallVoidMethod(env, ctx->listener_ref, ctx->mid_on_frame, (jint)ctx->format_type, (jint)rgba_bytes);
+        if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+    }
+}
+
+static void process_uvc_packet(
+    UvcStreamCtx *ctx,
+    JNIEnv *env,
+    const uint8_t *pkt,
+    int actual_len,
+    size_t *frame_len,
+    int *last_fid,
+    int *frame_err,
+    size_t max_expected
+) {
+    if (actual_len < 2) return;
+    uint8_t hdr_len = pkt[0];
+    uint8_t hdr_info = pkt[1];
+
+    /* Handle Bulk continuation chunks inside multi-URB payload transfers */
+    if (ctx->is_bulk && *frame_len > 0 && (hdr_len < 2 || hdr_len > 12 || (hdr_info & 0x80) == 0)) {
+        if (!(*frame_err) && *frame_len + (size_t)actual_len <= ctx->raw_cap) {
+            memcpy(ctx->raw_frame + *frame_len, pkt, (size_t)actual_len);
+            *frame_len += (size_t)actual_len;
+        }
+        int mjpeg_done = (ctx->format_type == FMT_MJPEG && *frame_len >= 4 &&
+                          ctx->raw_frame[*frame_len - 2] == 0xFF &&
+                          ctx->raw_frame[*frame_len - 1] == 0xD9);
+        if (mjpeg_done || (max_expected > 0 && *frame_len >= max_expected)) {
+            if (!(*frame_err)) deliver_frame(ctx, env, *frame_len);
+            *frame_len = 0;
+            *frame_err = 0;
+        }
+        return;
+    }
+
+    if (hdr_len < 2 || hdr_len > actual_len || hdr_len > 16) {
+        return;
+    }
+
+    if (hdr_info & 0x40) { /* UVC_STREAM_ERR */
+        *frame_err = 1;
+        return;
+    }
+
+    int fid = hdr_info & 0x01;
+    int eof = (hdr_info & 0x02) != 0;
+
+    if (*last_fid != -1 && fid != *last_fid) {
+        if (*frame_len > 0 && !(*frame_err)) {
+            deliver_frame(ctx, env, *frame_len);
+        }
+        *frame_len = 0;
+        *frame_err = 0;
+    }
+    *last_fid = fid;
+
+    int payload_len = actual_len - (int)hdr_len;
+    if (payload_len > 0 && !(*frame_err)) {
+        if (*frame_len + (size_t)payload_len <= ctx->raw_cap) {
+            memcpy(ctx->raw_frame + *frame_len, pkt + hdr_len, (size_t)payload_len);
+            *frame_len += (size_t)payload_len;
+        } else {
+            *frame_err = 1;
+        }
+    }
+
+    if ((eof || (max_expected > 0 && *frame_len >= max_expected)) && *frame_len > 0) {
+        if (!(*frame_err)) {
+            deliver_frame(ctx, env, *frame_len);
+        }
+        *frame_len = 0;
+        *frame_err = 0;
+        if (eof) {
+            *last_fid = fid ^ 1;
+        }
+    }
+}
+
+static void *uvc_stream_thread(void *arg) {
+    UvcStreamCtx *ctx = (UvcStreamCtx *)arg;
+    JNIEnv *env = NULL;
+    if ((*ctx->jvm)->AttachCurrentThread(ctx->jvm, &env, NULL) != JNI_OK || env == NULL) {
+        return NULL;
+    }
+
+    size_t frame_len = 0;
+    int last_fid = -1;
+    int frame_err = 0;
+    int err_streak = 0;
+    int disconnected = 0;
+
+    size_t max_expected = 0;
+    if (ctx->format_type == FMT_YUY2 || ctx->format_type == FMT_UYVY) {
+        max_expected = (size_t)ctx->width * (size_t)ctx->height * 2;
+    } else if (ctx->format_type == FMT_NV12) {
+        max_expected = ((size_t)ctx->width * (size_t)ctx->height * 3) / 2;
+    }
+
+    while (ctx->running) {
+        struct usbdevfs_urb *urb = NULL;
+        int rc = ioctl(ctx->fd, USBDEVFS_REAPURB, &urb);
+        if (rc < 0) {
+            if (errno == EINTR || errno == EAGAIN) continue;
+            if (!ctx->running) break;
+            err_streak++;
+            if (errno == ENODEV || errno == ESHUTDOWN || errno == EBADF || err_streak > 30) {
+                disconnected = 1;
+                break;
+            }
+            usleep(2000);
+            continue;
+        }
+        err_streak = 0;
+        if (!ctx->running || urb == NULL) break;
+
+        if (ctx->is_bulk) {
+            if (urb->status == 0 && urb->actual_length > 0) {
+                process_uvc_packet(ctx, env, (const uint8_t *)urb->buffer, urb->actual_length,
+                                   &frame_len, &last_fid, &frame_err, max_expected);
+            }
+        } else {
+            uint8_t *base = (uint8_t *)urb->buffer;
+            int offset = 0;
+            for (int i = 0; i < urb->number_of_packets; i++) {
+                int pkt_stride = urb->iso_frame_desc[i].length;
+                int act_len = urb->iso_frame_desc[i].actual_length;
+                int status = urb->iso_frame_desc[i].status;
+                if (status == 0 && act_len > 0) {
+                    process_uvc_packet(ctx, env, base + offset, act_len,
+                                       &frame_len, &last_fid, &frame_err, max_expected);
+                }
+                urb->iso_frame_desc[i].status = 0;
+                urb->iso_frame_desc[i].actual_length = 0;
+                offset += pkt_stride;
+            }
+        }
+
+        if (ctx->running) {
+            urb->status = 0;
+            urb->actual_length = 0;
+            urb->error_count = 0;
+            if (ioctl(ctx->fd, USBDEVFS_SUBMITURB, urb) < 0) {
+                if (errno == ENODEV || errno == ESHUTDOWN || errno == EBADF) {
+                    disconnected = 1;
+                    break;
+                }
+            }
+        }
+    }
+
+    if (disconnected && ctx->running) {
+        ctx->running = 0;
+        (*env)->CallVoidMethod(env, ctx->listener_ref, ctx->mid_on_disconnected);
+        if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+    }
+
+    (*ctx->jvm)->DetachCurrentThread(ctx->jvm);
+    return NULL;
+}
+
+static void cleanup_ctx(JNIEnv *env, UvcStreamCtx *ctx) {
+    if (!ctx) return;
+    ctx->running = 0;
+
+    for (int i = 0; i < ctx->num_urbs; i++) {
+        if (ctx->urbs[i]) {
+            ioctl(ctx->fd, USBDEVFS_DISCARDURB, ctx->urbs[i]);
+        }
+    }
+
+    if (ctx->thread_started) {
+        pthread_join(ctx->thread, NULL);
+        ctx->thread_started = 0;
+    }
+
+    /* Drain any discarded URBs remaining in kernel completion queue before freeing */
+    for (int k = 0; k < MAX_URBS * 2; k++) {
+        struct usbdevfs_urb *reaped = NULL;
+        if (ioctl(ctx->fd, USBDEVFS_REAPURBNDELAY, &reaped) < 0) break;
+    }
+
+    if (!ctx->is_bulk && ctx->fd >= 0) {
+        struct usbdevfs_setinterface si;
+        si.interface = (unsigned int)ctx->vs_intf;
+        si.altsetting = 0;
+        ioctl(ctx->fd, USBDEVFS_SETINTERFACE, &si);
+    }
+
+    for (int i = 0; i < ctx->num_urbs; i++) {
+        free(ctx->urbs[i]);
+        free(ctx->urb_bufs[i]);
+    }
+    free(ctx->raw_frame);
+
+    if (env) {
+        if (ctx->listener_ref) (*env)->DeleteGlobalRef(env, ctx->listener_ref);
+        if (ctx->out_buf_ref) (*env)->DeleteGlobalRef(env, ctx->out_buf_ref);
+    }
+    free(ctx);
+}
+
+JNIEXPORT jint JNICALL
+Java_com_mikroskopcam_app_UvcNative_nativePrepareInterfaces(
+    JNIEnv *env, jclass clazz, jint fd, jint vcIntf, jint vsIntf
+) {
+    (void)env; (void)clazz;
+    int intfs[2] = { vcIntf, vsIntf };
+    for (int i = 0; i < 2; i++) {
+        if (intfs[i] < 0) continue;
+        struct usbdevfs_ioctl cmd;
+        cmd.ifno = intfs[i];
+        cmd.ioctl_code = USBDEVFS_DISCONNECT;
+        cmd.data = NULL;
+        ioctl(fd, USBDEVFS_IOCTL, &cmd);
+
+        unsigned int ifnum = (unsigned int)intfs[i];
+        int rc = ioctl(fd, USBDEVFS_CLAIMINTERFACE, &ifnum);
+        if (rc < 0 && intfs[i] == vsIntf) {
+            return -errno;
+        }
+    }
+
+    struct usbdevfs_setinterface si;
+    si.interface = (unsigned int)vsIntf;
+    si.altsetting = 0;
+    ioctl(fd, USBDEVFS_SETINTERFACE, &si);
+    return 0;
+}
+
+JNIEXPORT void JNICALL
+Java_com_mikroskopcam_app_UvcNative_nativeReleaseInterfaces(
+    JNIEnv *env, jclass clazz, jint fd, jint vcIntf, jint vsIntf
+) {
+    (void)env; (void)clazz;
+    if (fd < 0) return;
+    if (vsIntf >= 0) {
+        struct usbdevfs_setinterface si = { (unsigned int)vsIntf, 0 };
+        ioctl(fd, USBDEVFS_SETINTERFACE, &si);
+        unsigned int ifnum = (unsigned int)vsIntf;
+        ioctl(fd, USBDEVFS_RELEASEINTERFACE, &ifnum);
+    }
+    if (vcIntf >= 0 && vcIntf != vsIntf) {
+        unsigned int ifnum = (unsigned int)vcIntf;
+        ioctl(fd, USBDEVFS_RELEASEINTERFACE, &ifnum);
+    }
+}
+
+JNIEXPORT jint JNICALL
+Java_com_mikroskopcam_app_UvcNative_nativeControlTransfer(
+    JNIEnv *env, jclass clazz, jint fd, jint reqType, jint req,
+    jint value, jint index, jbyteArray buf, jint len, jint timeoutMs
+) {
+    (void)clazz;
+    uint8_t tmp[128];
+    if (len < 0 || len > (int)sizeof(tmp)) return -EINVAL;
+    memset(tmp, 0, sizeof(tmp));
+
+    if (buf != NULL && len > 0 && (reqType & 0x80) == 0) {
+        (*env)->GetByteArrayRegion(env, buf, 0, len, (jbyte *)tmp);
+    }
+
+    struct usbdevfs_ctrltransfer ctrl;
+    ctrl.bRequestType = (uint8_t)(reqType & 0xFF);
+    ctrl.bRequest = (uint8_t)(req & 0xFF);
+    ctrl.wValue = (uint16_t)(value & 0xFFFF);
+    ctrl.wIndex = (uint16_t)(index & 0xFFFF);
+    ctrl.wLength = (uint16_t)len;
+    ctrl.timeout = (unsigned int)timeoutMs;
+    ctrl.data = len > 0 ? tmp : NULL;
+
+    int rc = ioctl(fd, USBDEVFS_CONTROL, &ctrl);
+    if (rc < 0) {
+        return -errno;
+    }
+
+    if (buf != NULL && rc > 0 && (reqType & 0x80) != 0) {
+        int copy_len = rc < len ? rc : len;
+        (*env)->SetByteArrayRegion(env, buf, 0, copy_len, (const jbyte *)tmp);
+    }
+    return rc;
+}
+
+JNIEXPORT jint JNICALL
+Java_com_mikroskopcam_app_UvcNative_nativeStartStream(
+    JNIEnv *env, jclass clazz,
+    jint fd, jint vsIntf, jint altSetting, jint epAddr, jint maxPacketSize,
+    jboolean isBulk, jint formatType, jint width, jint height,
+    jobject outBuffer, jobject listener
+) {
+    (void)clazz;
+    pthread_mutex_lock(&g_lock);
+    if (g_ctx != NULL) {
+        cleanup_ctx(env, g_ctx);
+        g_ctx = NULL;
+    }
+
+    uint8_t *out_ptr = (uint8_t *)(*env)->GetDirectBufferAddress(env, outBuffer);
+    jlong out_cap = (*env)->GetDirectBufferCapacity(env, outBuffer);
+    if (out_ptr == NULL || out_cap <= 0) {
+        pthread_mutex_unlock(&g_lock);
+        return -EINVAL;
+    }
+
+    if (!isBulk) {
+        struct usbdevfs_setinterface si;
+        si.interface = (unsigned int)vsIntf;
+        si.altsetting = (unsigned int)altSetting;
+        if (ioctl(fd, USBDEVFS_SETINTERFACE, &si) < 0) {
+            int err = -errno;
+            pthread_mutex_unlock(&g_lock);
+            return err;
+        }
+    }
+
+    UvcStreamCtx *ctx = (UvcStreamCtx *)calloc(1, sizeof(UvcStreamCtx));
+    if (!ctx) {
+        pthread_mutex_unlock(&g_lock);
+        return -ENOMEM;
+    }
+
+    (*env)->GetJavaVM(env, &ctx->jvm);
+    ctx->fd = fd;
+    ctx->vs_intf = vsIntf;
+    ctx->is_bulk = isBulk ? 1 : 0;
+    ctx->format_type = formatType;
+    ctx->width = width;
+    ctx->height = height;
+    ctx->out_ptr = out_ptr;
+    ctx->out_cap = (size_t)out_cap;
+    ctx->raw_cap = (size_t)width * (size_t)height * 3 + 65536;
+    ctx->raw_frame = (uint8_t *)malloc(ctx->raw_cap);
+    if (!ctx->raw_frame) {
+        cleanup_ctx(env, ctx);
+        pthread_mutex_unlock(&g_lock);
+        return -ENOMEM;
+    }
+
+    jclass cls = (*env)->GetObjectClass(env, listener);
+    ctx->mid_on_frame = (*env)->GetMethodID(env, cls, "onNativeFrame", "(II)V");
+    ctx->mid_on_disconnected = (*env)->GetMethodID(env, cls, "onNativeDisconnected", "()V");
+    ctx->listener_ref = (*env)->NewGlobalRef(env, listener);
+    ctx->out_buf_ref = (*env)->NewGlobalRef(env, outBuffer);
+
+    int pkt_size = maxPacketSize > 0 ? maxPacketSize : 1024;
+    if (pkt_size > 3072) pkt_size = 3072;
+    int pkts_per_urb = MAX_URB_BYTES / pkt_size;
+    if (pkts_per_urb < 2) pkts_per_urb = 2;
+    if (pkts_per_urb > 32) pkts_per_urb = 32;
+
+    ctx->num_urbs = ctx->is_bulk ? NUM_BULK_URBS : NUM_ISO_URBS;
+    int submitted_ok = 0;
+    int last_err = -EIO;
+
+    for (int i = 0; i < ctx->num_urbs; i++) {
+        size_t urb_struct_sz = sizeof(struct usbdevfs_urb) +
+            (ctx->is_bulk ? 0 : (size_t)pkts_per_urb * sizeof(struct usbdevfs_iso_packet_desc));
+        size_t buf_sz = ctx->is_bulk ? MAX_URB_BYTES : (size_t)(pkts_per_urb * pkt_size);
+
+        struct usbdevfs_urb *urb = (struct usbdevfs_urb *)calloc(1, urb_struct_sz);
+        uint8_t *ubuf = (uint8_t *)calloc(1, buf_sz);
+        ctx->urbs[i] = urb;
+        ctx->urb_bufs[i] = ubuf;
+        if (!urb || !ubuf) {
+            cleanup_ctx(env, ctx);
+            pthread_mutex_unlock(&g_lock);
+            return -ENOMEM;
+        }
+
+        urb->type = ctx->is_bulk ? USBDEVFS_URB_TYPE_BULK : USBDEVFS_URB_TYPE_ISO;
+        urb->endpoint = (unsigned char)(epAddr & 0xFF);
+        urb->buffer = ubuf;
+        urb->buffer_length = (int)buf_sz;
+        urb->usercontext = (void *)(intptr_t)i;
+
+        if (!ctx->is_bulk) {
+            urb->flags = USBDEVFS_URB_ISO_ASAP;
+            urb->number_of_packets = pkts_per_urb;
+            for (int p = 0; p < pkts_per_urb; p++) {
+                urb->iso_frame_desc[p].length = pkt_size;
+            }
+        }
+
+        if (ioctl(fd, USBDEVFS_SUBMITURB, urb) == 0) {
+            submitted_ok++;
+        } else {
+            last_err = -errno;
+            if (submitted_ok == 0) break;
+        }
+    }
+
+    if (submitted_ok == 0) {
+        LOGE("Initial SUBMITURB failed: %d", last_err);
+        cleanup_ctx(env, ctx);
+        pthread_mutex_unlock(&g_lock);
+        return last_err;
+    }
+
+    ctx->running = 1;
+    if (pthread_create(&ctx->thread, NULL, uvc_stream_thread, ctx) != 0) {
+        cleanup_ctx(env, ctx);
+        pthread_mutex_unlock(&g_lock);
+        return -EAGAIN;
+    }
+    ctx->thread_started = 1;
+    g_ctx = ctx;
+    pthread_mutex_unlock(&g_lock);
+    LOGI("UVC stream started: %dx%d fmt=%d alt=%d ep=0x%02X pkt=%d",
+         width, height, formatType, altSetting, epAddr, pkt_size);
+    return 0;
+}
+
+JNIEXPORT void JNICALL
+Java_com_mikroskopcam_app_UvcNative_nativeStopStream(JNIEnv *env, jclass clazz) {
+    (void)clazz;
+    pthread_mutex_lock(&g_lock);
+    if (g_ctx != NULL) {
+        cleanup_ctx(env, g_ctx);
+        g_ctx = NULL;
+    }
+    pthread_mutex_unlock(&g_lock);
+}

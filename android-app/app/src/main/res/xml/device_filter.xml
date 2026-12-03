@@ -1,5 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <!-- Kamera USB Eksternal UVC (Modul Webcam Laptop SMK Mugen / Toshiba / Mikroskop USB) -->
+    <usb-device class="239" subclass="2" />
+    <usb-device class="14" subclass="1" />
+    <usb-device class="14" subclass="2" />
+    <usb-device class="14" />
+
     <!-- Arduino Nano V3 Clone (CH340 / CH341) -->
     <usb-device vendor-id="6790" />
     <!-- Arduino Nano V3 Original (FTDI FT232R) -->
