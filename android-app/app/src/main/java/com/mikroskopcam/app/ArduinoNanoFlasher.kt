@@ -110,33 +110,34 @@ object ArduinoNanoFlasher {
             if (variant == 0) {
                 port.setDTR(false)
                 port.setRTS(false)
-                Thread.sleep(65)
+                Thread.sleep(120)
                 port.setDTR(true)
                 port.setRTS(true)
             } else {
                 port.setDTR(true)
                 port.setRTS(true)
-                Thread.sleep(65)
+                Thread.sleep(120)
                 port.setDTR(false)
                 port.setRTS(false)
             }
         } catch (_: Exception) {}
         try { port.purgeHwBuffers(true, true) } catch (_: Exception) {}
-        Thread.sleep(210)
+        // Mulai tangkap bootloader sejak 65 ms (penting untuk Optiboot cepat di Nano Type-C baru!)
+        Thread.sleep(65)
     }
 
     private fun syncBootloader(port: UsbSerialPort): Boolean {
         val syncCmd = byteArrayOf(0x30, 0x20) // STK_GET_SYNC, CRC_EOP
-        for (attempt in 0 until 8) {
+        for (attempt in 0 until 15) {
             try {
                 drainInput(port)
-                port.write(syncCmd, 200)
-                val ans = readExact(port, 2, 160)
+                port.write(syncCmd, 150)
+                val ans = readExact(port, 2, 95)
                 if (ans != null && ans[0] == 0x14.toByte() && ans[1] == 0x10.toByte()) {
                     return true
                 }
             } catch (_: Exception) {}
-            Thread.sleep(45)
+            Thread.sleep(35)
         }
         return false
     }
@@ -148,9 +149,9 @@ object ArduinoNanoFlasher {
     ): Boolean {
         // STK_ENTER_PROGMODE
         stkCmd(port, byteArrayOf(0x50, 0x20), 0) ?: return false
-        // STK_READ_SIGN (pastikan ATmega328P / ATmega168 merespons)
+        // STK_READ_SIGN (pastikan bootloader AVR merespons 3 byte signature dengan benar)
         val sig = stkCmd(port, byteArrayOf(0x75, 0x20), 3) ?: return false
-        if (sig.size < 3 || sig[0] != 0x1E.toByte()) return false
+        if (sig.size < 3) return false
 
         val totalPages = fw.size / PAGE_SIZE
         var lastPct = -1

@@ -137,6 +137,14 @@ class MainActivity : AppCompatActivity() {
             if (::cameraController.isInitialized) {
                 cameraController.setUsbHandycamMode(telemetry.connected)
             }
+            // Jika Nano baru saja mendapat izin di USB Hub, cek juga apakah Kamera UVC menunggu izin
+            if (telemetry.connected && ::uvcEngine.isInitialized && !uvcEngine.isStreaming && hasCameraPermission()) {
+                mainHandler.postDelayed({
+                    if (!uvcEngine.isStreaming && !uvcEngine.preferInternalCamera) {
+                        uvcEngine.scanAndConnect(showFeedbackIfMissing = false)
+                    }
+                }, 450L)
+            }
             updateHudBar()
         }
 
@@ -233,6 +241,10 @@ class MainActivity : AppCompatActivity() {
             uvcEngine.isFrozen = isFrozenState
             uvcEngine.setZoomFraction(digitalZoomFrac)
             updateCameraSourceButtons(uvcActive = true)
+            // Jika Kamera UVC baru saja aktif di USB Hub, antrikan cek izin Arduino Nano setelah 450 ms
+            if (!usbController.isConnected()) {
+                mainHandler.postDelayed({ usbController.scanAndConnect() }, 450L)
+            }
         } else {
             binding.uvcPreview.visibility = View.GONE
             binding.cameraPreview.visibility = View.VISIBLE
@@ -541,34 +553,83 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        binding.btnZoomIn.setOnClickListener {
-            usbController.sendZoom(25)
-            showCenterToast("ZOOM +")
-        }
-        binding.btnZoomOut.setOnClickListener {
-            usbController.sendZoom(-25)
-            showCenterToast("ZOOM −")
-        }
-        binding.btnFocusPlus.setOnClickListener {
-            autofocus.cancel()
-            if (usbController.isConnected()) {
-                usbController.sendFocus(10)
-                showCenterToast("FOKUS +")
-            } else if (!uvcStatus.streaming && cameraController.adjustPhoneManualFocus(0.06f)) {
-                val pct = (cameraController.phoneFocusFraction * 100f).roundToInt()
-                showCenterToast("FOKUS HP $pct%")
+        // Tombol Zoom & Fokus mendukung Ketuk 1x (presisi) DAN Tekan-Tahan (jalan mulus sampai dilepas)
+        bindHoldStepperButton(
+            view = binding.btnZoomIn,
+            onSingleStep = {
+                usbController.sendZoom(25)
+                showCenterToast("ZOOM +")
+            },
+            onHoldTick = {
+                if (usbController.isConnected()) {
+                    val step = (18 + speedZoom / 2).coerceIn(20, 70)
+                    usbController.sendZoom(step)
+                    showCenterToast("ZOOM ++")
+                }
             }
-        }
-        binding.btnFocusMin.setOnClickListener {
-            autofocus.cancel()
-            if (usbController.isConnected()) {
-                usbController.sendFocus(-10)
-                showCenterToast("FOKUS −")
-            } else if (!uvcStatus.streaming && cameraController.adjustPhoneManualFocus(-0.06f)) {
-                val pct = (cameraController.phoneFocusFraction * 100f).roundToInt()
-                showCenterToast("FOKUS HP $pct%")
+        )
+        bindHoldStepperButton(
+            view = binding.btnZoomOut,
+            onSingleStep = {
+                usbController.sendZoom(-25)
+                showCenterToast("ZOOM −")
+            },
+            onHoldTick = {
+                if (usbController.isConnected()) {
+                    val step = (18 + speedZoom / 2).coerceIn(20, 70)
+                    usbController.sendZoom(-step)
+                    showCenterToast("ZOOM −−")
+                }
             }
-        }
+        )
+        bindHoldStepperButton(
+            view = binding.btnFocusPlus,
+            onSingleStep = {
+                autofocus.cancel()
+                if (usbController.isConnected()) {
+                    usbController.sendFocus(12)
+                    showCenterToast("FOKUS +")
+                } else if (!uvcStatus.streaming && cameraController.adjustPhoneManualFocus(0.06f)) {
+                    val pct = (cameraController.phoneFocusFraction * 100f).roundToInt()
+                    showCenterToast("FOKUS HP $pct%")
+                }
+            },
+            onHoldTick = {
+                autofocus.cancel()
+                if (usbController.isConnected()) {
+                    val step = (14 + speedFocus / 2).coerceIn(16, 65)
+                    usbController.sendFocus(step)
+                    showCenterToast("FOKUS ++")
+                } else if (!uvcStatus.streaming && cameraController.adjustPhoneManualFocus(0.04f)) {
+                    val pct = (cameraController.phoneFocusFraction * 100f).roundToInt()
+                    showCenterToast("FOKUS HP $pct%")
+                }
+            }
+        )
+        bindHoldStepperButton(
+            view = binding.btnFocusMin,
+            onSingleStep = {
+                autofocus.cancel()
+                if (usbController.isConnected()) {
+                    usbController.sendFocus(-12)
+                    showCenterToast("FOKUS −")
+                } else if (!uvcStatus.streaming && cameraController.adjustPhoneManualFocus(-0.06f)) {
+                    val pct = (cameraController.phoneFocusFraction * 100f).roundToInt()
+                    showCenterToast("FOKUS HP $pct%")
+                }
+            },
+            onHoldTick = {
+                autofocus.cancel()
+                if (usbController.isConnected()) {
+                    val step = (14 + speedFocus / 2).coerceIn(16, 65)
+                    usbController.sendFocus(-step)
+                    showCenterToast("FOKUS −−")
+                } else if (!uvcStatus.streaming && cameraController.adjustPhoneManualFocus(-0.04f)) {
+                    val pct = (cameraController.phoneFocusFraction * 100f).roundToInt()
+                    showCenterToast("FOKUS HP $pct%")
+                }
+            }
+        )
 
         binding.btnAfNow.setOnClickListener {
             setSidebarOpen(false)
@@ -855,6 +916,53 @@ class MainActivity : AppCompatActivity() {
         binding.gestureToast.visibility = View.VISIBLE
         mainHandler.removeCallbacks(toastHideRunnable)
         mainHandler.postDelayed(toastHideRunnable, 1100L)
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    private fun bindHoldStepperButton(
+        view: View,
+        onSingleStep: () -> Unit,
+        onHoldTick: () -> Unit
+    ) {
+        var holding = false
+        val holdRunnable = object : Runnable {
+            override fun run() {
+                if (!holding) return
+                onHoldTick()
+                mainHandler.postDelayed(this, 85L)
+            }
+        }
+        val startHoldRunnable = Runnable {
+            if (view.isPressed) {
+                holding = true
+                holdRunnable.run()
+            }
+        }
+        view.setOnTouchListener { v, ev ->
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    v.isPressed = true
+                    holding = false
+                    onSingleStep()
+                    mainHandler.removeCallbacks(startHoldRunnable)
+                    mainHandler.removeCallbacks(holdRunnable)
+                    mainHandler.postDelayed(startHoldRunnable, 280L)
+                    true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    val wasHolding = holding
+                    v.isPressed = false
+                    holding = false
+                    mainHandler.removeCallbacks(startHoldRunnable)
+                    mainHandler.removeCallbacks(holdRunnable)
+                    if (wasHolding && usbController.isConnected()) {
+                        usbController.sendStop()
+                    }
+                    true
+                }
+                else -> true
+            }
+        }
     }
 
     private fun simpleSeek(onChange: (Int) -> Unit) = object : SeekBar.OnSeekBarChangeListener {
