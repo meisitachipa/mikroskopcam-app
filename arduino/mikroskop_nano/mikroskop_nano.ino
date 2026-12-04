@@ -34,6 +34,14 @@
 const uint8_t ZOOM_PINS[4]  = {2, 3, 4, 5}; // Mini L298N #1 (ZOOM)
 const uint8_t FOKUS_PINS[4] = {6, 7, 8, 9}; // Mini L298N #2 (FOKUS)
 const uint8_t VOLT_PIN      = A0;           // Opsional: pembagi 2x 10k Ohm
+const uint8_t POT_ZOOM_PIN  = A1;           // Opsional: Kaki Tengah Potensio 1 (ZOOM)
+const uint8_t POT_FOKUS_PIN = A2;           // Opsional: Kaki Tengah Potensio 2 (FOKUS)
+
+// Konfigurasi Potensio Analog (Anti-Kresek untuk Potensio Bekas + Auto-Diam jika kosong)
+const long POT_FULL_RANGE_STEPS       = 1600L; // 1 putaran penuh potensio = sapu penuh ujung-ke-ujung rel lensa
+const int  POT_DEADBAND_ADC           = 7;     // Anti-getar saat tangan lepas dari potensio bekas
+const int  POT_WAKE_THRESHOLD_ADC     = 22;    // Baru aktif setelah potensio benar-benar diputar jari
+const unsigned long POT_SAMPLE_MS     = 20UL;
 
 // ==================== BATAS AMAN MOTOR (ANTI KEBAKAR) ====================
 // Dikalibrasi khusus stepper mini handycam (Half-Step) & sinkron dgn Contrast AF aplikasi:
@@ -110,6 +118,19 @@ StepperMotor motorFokus = {FOKUS_PINS, 0, 0, 0, 0, 45, 5800UL, 0, 0, 0, false, f
 
 uint8_t driveMode = 1; // Default: 1 (Half-Step halus)
 unsigned long lastTelemetryMs = 0;
+unsigned long lastPotSampleMs = 0;
+
+struct PotControl {
+  uint8_t pin;
+  bool initialized;
+  bool awake;
+  int bootAdc;
+  int filteredAdc;
+  int anchorAdc;
+};
+
+PotControl potZoom  = {POT_ZOOM_PIN,  false, false, 1023, 1023, 1023};
+PotControl potFokus = {POT_FOKUS_PIN, false, false, 1023, 1023, 1023};
 
 char cmdBuf[48];
 uint8_t cmdLen = 0;
@@ -206,6 +227,48 @@ void stopAllMotors() {
   motorFokus.targetPos = motorFokus.currentPos;
   releaseMotor(motorZoom);
   releaseMotor(motorFokus);
+}
+
+// ==================== PEMBACA POTENSIO ANALOG (A1 ZOOM & A2 FOKUS) ====================
+int readPotSmooth(uint8_t pin) {
+  (void)analogRead(pin); // Buang 1 sampel perpindahan mux ADC
+  long sum = 0;
+  for (uint8_t i = 0; i < 8; i++) {
+    sum += analogRead(pin);
+  }
+  return (int)(sum >> 3);
+}
+
+void updatePotChannel(PotControl &pot, StepperMotor &motor) {
+  int raw = readPotSmooth(pot.pin);
+  if (!pot.initialized) {
+    pot.bootAdc = raw;
+    pot.filteredAdc = raw;
+    pot.anchorAdc = raw;
+    pot.initialized = true;
+    return;
+  }
+
+  // Filter halus EMA (3/4 nilai lama + 1/4 nilai baru) meredam noise potensio tua/kotor
+  pot.filteredAdc = (pot.filteredAdc * 3 + raw) >> 2;
+
+  if (!pot.awake) {
+    if (abs(pot.filteredAdc - pot.bootAdc) >= POT_WAKE_THRESHOLD_ADC) {
+      pot.awake = true;
+      pot.anchorAdc = pot.bootAdc;
+    } else {
+      return;
+    }
+  }
+
+  int diffAdc = pot.filteredAdc - pot.anchorAdc;
+  if (abs(diffAdc) >= POT_DEADBAND_ADC) {
+    long deltaSteps = ((long)diffAdc * POT_FULL_RANGE_STEPS) / 1023L;
+    if (deltaSteps != 0) {
+      pot.anchorAdc = pot.filteredAdc;
+      queueSteps(motor, deltaSteps);
+    }
+  }
 }
 
 // ==================== BACA VOLTASE A0 (DETEKSI PIN KOSONG OTOMATIS) ====================
@@ -360,22 +423,33 @@ void setup() {
     digitalWrite(FOKUS_PINS[i], LOW);
   }
   pinMode(VOLT_PIN, INPUT);
+  // INPUT_PULLUP mengunci pin kosong di 1023 stabil (0 noise bila potensio belum dipasang),
+  // dan tetap bekerja mulus 0..1023 saat potensio 3-kaki (GND - A1/A2 - 5V) dipasang!
+  pinMode(POT_ZOOM_PIN, INPUT_PULLUP);
+  pinMode(POT_FOKUS_PIN, INPUT_PULLUP);
 
   motorZoom.stepDelayUs  = speedPctToDelayUs(motorZoom.speedPct);
   motorFokus.stepDelayUs = speedPctToDelayUs(motorFokus.speedPct);
 
   Serial.begin(115200);
   delay(80);
-  Serial.println(F("READY:MIKROSKOP_NANO_V1.2"));
+  Serial.println(F("READY:MIKROSKOP_NANO_V1.3"));
   sendTelemetry();
 }
 
 void loop() {
   readSerial();
+
+  unsigned long nowMs = millis();
+  if (nowMs - lastPotSampleMs >= POT_SAMPLE_MS) {
+    lastPotSampleMs = nowMs;
+    updatePotChannel(potZoom, motorZoom);
+    updatePotChannel(potFokus, motorFokus);
+  }
+
   updateMotor(motorZoom);
   updateMotor(motorFokus);
 
-  unsigned long nowMs = millis();
   if (nowMs - lastTelemetryMs >= TELEMETRY_MS) {
     lastTelemetryMs = nowMs;
     sendTelemetry();
