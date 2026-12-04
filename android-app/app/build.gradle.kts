@@ -11,8 +11,8 @@ android {
         applicationId = "com.mikroskopcam.app"
         minSdk = 21          // Android 5.0 Lollipop
         targetSdk = 35       // Kompatibel penuh sampai Android 15 & Android 16 (API 36)
-        versionCode = 7
-        versionName = "1.2.2"
+        versionCode = 8
+        versionName = "1.2.3"
         vectorDrawables.useSupportLibrary = true
 
         ndk {

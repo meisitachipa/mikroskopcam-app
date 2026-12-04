@@ -29,6 +29,7 @@
  */
 
 #include <Arduino.h>
+#include <EEPROM.h>
 
 // ==================== KONFIGURASI PIN ====================
 const uint8_t ZOOM_PINS[4]  = {2, 3, 4, 5}; // Mini L298N #1 (ZOOM)
@@ -37,11 +38,11 @@ const uint8_t VOLT_PIN      = A0;           // Opsional: pembagi 2x 10k Ohm
 const uint8_t POT_ZOOM_PIN  = A1;           // Opsional: Kaki Tengah Potensio 1 (ZOOM)
 const uint8_t POT_FOKUS_PIN = A2;           // Opsional: Kaki Tengah Potensio 2 (FOKUS)
 
-// Konfigurasi Potensio Analog (Anti-Kresek untuk Potensio Bekas + Auto-Diam jika kosong)
-const long POT_FULL_RANGE_STEPS       = 1600L; // 1 putaran penuh potensio = sapu penuh ujung-ke-ujung rel lensa
-const int  POT_DEADBAND_ADC           = 7;     // Anti-getar saat tangan lepas dari potensio bekas
-const int  POT_WAKE_THRESHOLD_ADC     = 22;    // Baru aktif setelah potensio benar-benar diputar jari
-const unsigned long POT_SAMPLE_MS     = 20UL;
+// Konfigurasi Potensio Analog Halus (Sensitivitas ikut Slider Speed Zoom & Fokus yang tersimpan di EEPROM!)
+const int  POT_DEADBAND_ADC           = 6;     // Anti-getar saat tangan lepas dari potensio bekas
+const int  POT_WAKE_THRESHOLD_ADC     = 18;    // Baru aktif setelah potensio benar-benar diputar jari
+const unsigned long POT_SAMPLE_MS     = 22UL;
+const uint8_t EEPROM_MAGIC            = 0xA7;
 
 // ==================== BATAS AMAN MOTOR (ANTI KEBAKAR) ====================
 // Dikalibrasi khusus stepper mini handycam (Half-Step) & sinkron dgn Contrast AF aplikasi:
@@ -113,12 +114,14 @@ struct StepperMotor {
   bool invertDir;
 };
 
-StepperMotor motorZoom  = {ZOOM_PINS,  0, 0, 0, 0, 55, 5000UL, 0, 0, 0, false, false, false};
-StepperMotor motorFokus = {FOKUS_PINS, 0, 0, 0, 0, 45, 5800UL, 0, 0, 0, false, false, false};
+StepperMotor motorZoom  = {ZOOM_PINS,  0, 0, 0, 0, 45, 5800UL, 0, 0, 0, false, false, false};
+StepperMotor motorFokus = {FOKUS_PINS, 0, 0, 0, 0, 28, 7200UL, 0, 0, 0, false, false, false};
 
 uint8_t driveMode = 1; // Default: 1 (Half-Step halus)
 unsigned long lastTelemetryMs = 0;
 unsigned long lastPotSampleMs = 0;
+bool eepromDirty = false;
+unsigned long eepromDirtyMs = 0;
 
 struct PotControl {
   uint8_t pin;
@@ -229,7 +232,39 @@ void stopAllMotors() {
   releaseMotor(motorFokus);
 }
 
-// ==================== PEMBACA POTENSIO ANALOG (A1 ZOOM & A2 FOKUS) ====================
+// ==================== SIMPAN & BACA SETELAN SIDEBAR DI EEPROM PERMANEN ====================
+void markSettingsDirty() {
+  eepromDirty = true;
+  eepromDirtyMs = millis();
+}
+
+void flushSettingsToEepromIfDue() {
+  if (!eepromDirty) return;
+  if (millis() - eepromDirtyMs < 700UL) return;
+  eepromDirty = false;
+  EEPROM.update(0, EEPROM_MAGIC);
+  EEPROM.update(1, motorZoom.speedPct);
+  EEPROM.update(2, motorFokus.speedPct);
+  EEPROM.update(3, driveMode);
+  EEPROM.update(4, motorZoom.invertDir ? 1 : 0);
+  EEPROM.update(5, motorFokus.invertDir ? 1 : 0);
+}
+
+void loadSettingsFromEeprom() {
+  if (EEPROM.read(0) != EEPROM_MAGIC) return;
+  uint8_t sz = EEPROM.read(1);
+  uint8_t sf = EEPROM.read(2);
+  uint8_t dm = EEPROM.read(3);
+  uint8_t iz = EEPROM.read(4);
+  uint8_t inf = EEPROM.read(5);
+  if (sz >= 1 && sz <= 100) motorZoom.speedPct = sz;
+  if (sf >= 1 && sf <= 100) motorFokus.speedPct = sf;
+  if (dm <= 2) driveMode = dm;
+  motorZoom.invertDir = (iz == 1);
+  motorFokus.invertDir = (inf == 1);
+}
+
+// ==================== PEMBACA POTENSIO ANALOG HALUS (A1 ZOOM & A2 FOKUS) ====================
 int readPotSmooth(uint8_t pin) {
   (void)analogRead(pin); // Buang 1 sampel perpindahan mux ADC
   long sum = 0;
@@ -237,6 +272,15 @@ int readPotSmooth(uint8_t pin) {
     sum += analogRead(pin);
   }
   return (int)(sum >> 3);
+}
+
+// Sensitivitas rentang langkah mengikuti slider Speed Zoom / Speed Fokus dari Sidebar:
+// Speed 10% -> ~430 langkah/putaran (ekstra halus mikroskopis!)
+// Speed 28% -> ~600 langkah/putaran (default Fokus halus & kalem!)
+// Speed 45% -> ~780 langkah/putaran (default Zoom pas!)
+// Speed 100% -> ~1330 langkah/putaran (sapu cepat)
+long potRangeForSpeed(uint8_t speedPct) {
+  return 330L + (long)speedPct * 10L;
 }
 
 void updatePotChannel(PotControl &pot, StepperMotor &motor) {
@@ -249,8 +293,8 @@ void updatePotChannel(PotControl &pot, StepperMotor &motor) {
     return;
   }
 
-  // Filter halus EMA (3/4 nilai lama + 1/4 nilai baru) meredam noise potensio tua/kotor
-  pot.filteredAdc = (pot.filteredAdc * 3 + raw) >> 2;
+  // Filter lembut 7/8 + 1/8 agar putaran potensio bekas mengalir mulus tidak loncat kaget
+  pot.filteredAdc = (pot.filteredAdc * 7 + raw) >> 3;
 
   if (!pot.awake) {
     if (abs(pot.filteredAdc - pot.bootAdc) >= POT_WAKE_THRESHOLD_ADC) {
@@ -263,7 +307,11 @@ void updatePotChannel(PotControl &pot, StepperMotor &motor) {
 
   int diffAdc = pot.filteredAdc - pot.anchorAdc;
   if (abs(diffAdc) >= POT_DEADBAND_ADC) {
-    long deltaSteps = ((long)diffAdc * POT_FULL_RANGE_STEPS) / 1023L;
+    long rangeSteps = potRangeForSpeed(motor.speedPct);
+    long deltaSteps = ((long)diffAdc * rangeSteps) / 1023L;
+    // Batasi lonjakan per siklus (anti-loncat pada potensio volume tipe A logaritmik)
+    if (deltaSteps > 35L)  deltaSteps = 35L;
+    if (deltaSteps < -35L) deltaSteps = -35L;
     if (deltaSteps != 0) {
       pot.anchorAdc = pot.filteredAdc;
       queueSteps(motor, deltaSteps);
@@ -367,6 +415,7 @@ void handleCommand(char* line) {
     if (spd > 100) spd = 100;
     motorZoom.speedPct = (uint8_t)spd;
     motorZoom.stepDelayUs = speedPctToDelayUs(motorZoom.speedPct);
+    markSettingsDirty();
     Serial.print(F("OK:SZ:"));
     Serial.println(motorZoom.speedPct);
   }
@@ -376,6 +425,7 @@ void handleCommand(char* line) {
     if (spd > 100) spd = 100;
     motorFokus.speedPct = (uint8_t)spd;
     motorFokus.stepDelayUs = speedPctToDelayUs(motorFokus.speedPct);
+    markSettingsDirty();
     Serial.print(F("OK:SF:"));
     Serial.println(motorFokus.speedPct);
   }
@@ -383,17 +433,20 @@ void handleCommand(char* line) {
     int m = atoi(line + 2);
     if (m >= 0 && m <= 2) {
       driveMode = (uint8_t)m;
+      markSettingsDirty();
       Serial.print(F("OK:M:"));
       Serial.println(driveMode);
     }
   }
   else if (strncmp(line, "IZ:", 3) == 0) {
     motorZoom.invertDir = (atoi(line + 3) != 0);
+    markSettingsDirty();
     Serial.print(F("OK:IZ:"));
     Serial.println(motorZoom.invertDir ? 1 : 0);
   }
   else if (strncmp(line, "IF:", 3) == 0) {
     motorFokus.invertDir = (atoi(line + 3) != 0);
+    markSettingsDirty();
     Serial.print(F("OK:IF:"));
     Serial.println(motorFokus.invertDir ? 1 : 0);
   }
@@ -428,12 +481,13 @@ void setup() {
   pinMode(POT_ZOOM_PIN, INPUT_PULLUP);
   pinMode(POT_FOKUS_PIN, INPUT_PULLUP);
 
+  loadSettingsFromEeprom();
   motorZoom.stepDelayUs  = speedPctToDelayUs(motorZoom.speedPct);
   motorFokus.stepDelayUs = speedPctToDelayUs(motorFokus.speedPct);
 
   Serial.begin(115200);
   delay(80);
-  Serial.println(F("READY:MIKROSKOP_NANO_V1.3"));
+  Serial.println(F("READY:MIKROSKOP_NANO_V1.4"));
   sendTelemetry();
 }
 
@@ -449,6 +503,7 @@ void loop() {
 
   updateMotor(motorZoom);
   updateMotor(motorFokus);
+  flushSettingsToEepromIfDue();
 
   if (nowMs - lastTelemetryMs >= TELEMETRY_MS) {
     lastTelemetryMs = nowMs;

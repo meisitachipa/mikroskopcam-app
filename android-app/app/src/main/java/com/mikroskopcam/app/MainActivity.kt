@@ -34,6 +34,7 @@ class MainActivity : AppCompatActivity() {
 
     companion object {
         private const val REQ_PERMISSIONS = 101
+        private const val PREFS_NAME = "mikroskop_prefs"
     }
 
     private lateinit var binding: ActivityMainBinding
@@ -53,8 +54,8 @@ class MainActivity : AppCompatActivity() {
     private var isGridVisible = false
     private var isInverted = false
     private var isFrozenState = false
-    private var speedZoom = 55
-    private var speedFocus = 45
+    private var speedZoom = 45
+    private var speedFocus = 28
     private var currentDriveMode = 1
     private var recSeconds = 0
     private var isRightSidebarOpen = false
@@ -118,6 +119,7 @@ class MainActivity : AppCompatActivity() {
         binding = ActivityMainBinding.inflate(layoutInflater)
         setContentView(binding.root)
         applyImmersiveFullscreen()
+        loadSavedPrefs()
 
         batteryMonitor = BatteryMonitor(this)
         usbController = ArduinoUsbController(
@@ -661,11 +663,13 @@ class MainActivity : AppCompatActivity() {
         binding.seekSpeedZoom.setOnSeekBarChangeListener(simpleSeek { p ->
             speedZoom = p + 1
             binding.valSpeedZoom.text = "$speedZoom%"
+            savePrefs()
             usbController.sendSpeedZoom(speedZoom)
         })
         binding.seekSpeedFocus.setOnSeekBarChangeListener(simpleSeek { p ->
             speedFocus = p + 1
             binding.valSpeedFocus.text = "$speedFocus%"
+            savePrefs()
             usbController.sendSpeedFocus(speedFocus)
         })
         binding.seekExposure.setOnSeekBarChangeListener(simpleSeek { p ->
@@ -683,6 +687,7 @@ class MainActivity : AppCompatActivity() {
                     v.setTextColor(Color.parseColor(if (i == idx) "#E0F2FE" else "#94A3B8"))
                 }
                 currentDriveMode = idx
+                savePrefs()
                 usbController.sendDriveMode(idx)
                 showCenterToast(listOf("HEMAT", "HALUS", "KUAT")[idx])
             }
@@ -791,6 +796,7 @@ class MainActivity : AppCompatActivity() {
 
         binding.btnInvert.setOnClickListener {
             isInverted = !isInverted
+            savePrefs()
             usbController.sendInvertZoom(isInverted)
             usbController.sendInvertFocus(isInverted)
             binding.btnInvert.setBackgroundResource(
@@ -909,6 +915,37 @@ class MainActivity : AppCompatActivity() {
 
         binding.hudText.text =
             "$camTxt │ $nanoPart │ HP $hpV $hpMa $hpTemp ${batt.percent}% │ Z:$zPos ($camZ) F:$fPos"
+    }
+
+    private fun loadSavedPrefs() {
+        val sp = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+        speedZoom = sp.getInt("speed_zoom", 45).coerceIn(1, 100)
+        speedFocus = sp.getInt("speed_focus", 28).coerceIn(1, 100)
+        currentDriveMode = sp.getInt("drive_mode", 1).coerceIn(0, 2)
+        isInverted = sp.getBoolean("invert_dir", false)
+
+        binding.seekSpeedZoom.progress = speedZoom - 1
+        binding.valSpeedZoom.text = "$speedZoom%"
+        binding.seekSpeedFocus.progress = speedFocus - 1
+        binding.valSpeedFocus.text = "$speedFocus%"
+
+        val modeViews = listOf(binding.btnMode0, binding.btnMode1, binding.btnMode2)
+        modeViews.forEachIndexed { i, v ->
+            v.setBackgroundResource(if (i == currentDriveMode) R.drawable.bg_seg_active else 0)
+            v.setTextColor(Color.parseColor(if (i == currentDriveMode) "#E0F2FE" else "#94A3B8"))
+        }
+        binding.btnInvert.setBackgroundResource(
+            if (isInverted) R.drawable.bg_tile_active else R.drawable.bg_tile
+        )
+    }
+
+    private fun savePrefs() {
+        getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
+            .putInt("speed_zoom", speedZoom)
+            .putInt("speed_focus", speedFocus)
+            .putInt("drive_mode", currentDriveMode)
+            .putBoolean("invert_dir", isInverted)
+            .apply()
     }
 
     private fun showCenterToast(msg: String) {
