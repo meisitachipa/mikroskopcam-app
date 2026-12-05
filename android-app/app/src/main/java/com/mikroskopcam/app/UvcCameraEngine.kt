@@ -53,7 +53,9 @@ class UvcCameraEngine(
 
         private const val VS_PROBE_CONTROL = 0x0100
         private const val VS_COMMIT_CONTROL = 0x0200
+        private const val CT_AE_PRIORITY_CONTROL = 0x0300
         private const val PU_BRIGHTNESS_CONTROL = 0x0200
+        private const val PU_POWER_LINE_FREQUENCY_CONTROL = 0x0500
 
         private val KNOWN_SERIAL_VIDS = setOf(6790, 1027, 4292, 1659, 9025, 10755)
     }
@@ -79,6 +81,7 @@ class UvcCameraEngine(
         val bcdUvc: Int,
         val vcIntf: Int,
         val vsIntf: Int,
+        val itId: Int,
         val puId: Int,
         val modes: List<UvcMode>,
         val endpoints: List<UvcAltEndpoint>
@@ -162,6 +165,9 @@ class UvcCameraEngine(
             }
 
             override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, width: Int, height: Int) {
+                synchronized(renderLock) {
+                    st.setDefaultBufferSize(streamWidth, streamHeight)
+                }
                 configureTransform(width, height)
             }
 
@@ -345,6 +351,9 @@ class UvcCameraEngine(
             return
         }
 
+        // Kunci framerate konstan 30 FPS (matikan auto-exposure FPS drop di Bison/Chicony/Sonix) + anti-flicker 50Hz PLN
+        configureLowLatencyControls(fd, parsed.vcIntf, parsed.itId, parsed.puId)
+
         // Coba kandidat resolusi/format dari skor tertinggi hingga berhasil streaming
         for (mode in parsed.modes) {
             val negotiatedPayload = negotiateProbeCommit(fd, parsed.bcdUvc, parsed.vsIntf, mode)
@@ -490,13 +499,22 @@ class UvcCameraEngine(
 
             if (bmp != null) {
                 renderedBmp = bmp
+                val st = textureView.surfaceTexture
+                if (st != null) {
+                    st.setDefaultBufferSize(streamWidth, streamHeight)
+                }
                 val surf = previewSurface
                 if (surf != null && surf.isValid) {
                     try {
                         val canvas = surf.lockCanvas(null)
                         if (canvas != null) {
-                            dstRect.set(0, 0, canvas.width, canvas.height)
-                            canvas.drawBitmap(bmp, null, dstRect, drawPaint)
+                            val activePaint = if (exposurePercent == 100) null else drawPaint
+                            if (canvas.width == bmp.width && canvas.height == bmp.height) {
+                                canvas.drawBitmap(bmp, 0f, 0f, activePaint)
+                            } else {
+                                dstRect.set(0, 0, canvas.width, canvas.height)
+                                canvas.drawBitmap(bmp, null, dstRect, drawPaint)
+                            }
                             surf.unlockCanvasAndPost(canvas)
                         }
                     } catch (_: Exception) {}
@@ -715,6 +733,22 @@ class UvcCameraEngine(
 
     // ==================== PARSER DESKRIPTOR & PROBE/COMMIT UVC ====================
 
+    private fun configureLowLatencyControls(fd: Int, vcIntf: Int, itId: Int, puId: Int) {
+        if (vcIntf < 0) return
+        // Matikan Auto-Exposure Low-Light Frame Drop (bAutoExposurePriority = 0 -> tahan 30 FPS konstan!)
+        if (itId > 0) {
+            val itIndex = (itId shl 8) or (vcIntf and 0xFF)
+            val zero = byteArrayOf(0x00)
+            UvcNative.nativeControlTransfer(fd, 0x21, REQ_SET_CUR, CT_AE_PRIORITY_CONTROL, itIndex, zero, 1, 120)
+        }
+        // Set Power-Line Frequency = 50 Hz (standar PLN Indonesia agar bebas kedip lampu LED)
+        if (puId > 0) {
+            val puIndex = (puId shl 8) or (vcIntf and 0xFF)
+            val fiftyHz = byteArrayOf(0x01)
+            UvcNative.nativeControlTransfer(fd, 0x21, REQ_SET_CUR, PU_POWER_LINE_FREQUENCY_CONTROL, puIndex, fiftyHz, 1, 120)
+        }
+    }
+
     private fun negotiateProbeCommit(fd: Int, bcdUvc: Int, vsIntf: Int, mode: UvcMode): Int? {
         val sizesToTry = if (bcdUvc >= 0x0110) intArrayOf(34, 26) else intArrayOf(26, 34)
         for (ctrlLen in sizesToTry) {
@@ -737,10 +771,12 @@ class UvcCameraEngine(
 
             val reply = ByteArray(ctrlLen)
             val getProbe = UvcNative.nativeControlTransfer(fd, 0xA1, REQ_GET_CUR, VS_PROBE_CONTROL, vsIntf, reply, ctrlLen, 500)
+            val negotiatedIv = if (getProbe >= 26) getLe32(reply, 4) else mode.frameInterval
             val commitBuf = if (getProbe >= 26) {
-                // Pastikan format/frame sesuai permintaan kita bila firmware kamera meresetnya
+                // Pastikan format/frame & interval tercepat dikunci saat COMMIT
                 reply[2] = (mode.formatIndex and 0xFF).toByte()
                 reply[3] = (mode.frameIndex and 0xFF).toByte()
+                putLe32(reply, 4, mode.frameInterval)
                 reply
             } else {
                 val estFrame = mode.width * mode.height * 2
@@ -748,7 +784,11 @@ class UvcCameraEngine(
                 ctrl
             }
 
-            val commitRc = UvcNative.nativeControlTransfer(fd, 0x21, REQ_SET_CUR, VS_COMMIT_CONTROL, vsIntf, commitBuf, ctrlLen, 500)
+            var commitRc = UvcNative.nativeControlTransfer(fd, 0x21, REQ_SET_CUR, VS_COMMIT_CONTROL, vsIntf, commitBuf, ctrlLen, 500)
+            if (commitRc < 0 && getProbe >= 26 && negotiatedIv > 0) {
+                putLe32(commitBuf, 4, negotiatedIv)
+                commitRc = UvcNative.nativeControlTransfer(fd, 0x21, REQ_SET_CUR, VS_COMMIT_CONTROL, vsIntf, commitBuf, ctrlLen, 500)
+            }
             if (commitRc >= 0) {
                 val maxPayload = getLe32(commitBuf, 22)
                 return maxPayload.coerceAtLeast(0)
@@ -761,27 +801,27 @@ class UvcCameraEngine(
         allEps: List<UvcAltEndpoint>,
         negotiatedPayload: Int
     ): List<UvcAltEndpoint> {
-        val iso = allEps.filter { !it.isBulk && it.altSetting > 0 }.sortedBy { it.effectiveMaxPacket }
-        if (iso.isEmpty()) {
+        val isoDesc = allEps.filter { !it.isBulk && it.altSetting > 0 }.sortedByDescending { it.effectiveMaxPacket }
+        if (isoDesc.isEmpty()) {
             return allEps.filter { it.isBulk }
         }
-        if (negotiatedPayload <= 0) {
-            return iso.sortedByDescending { it.effectiveMaxPacket }
+        // Utamakan pipa bandwidth tertinggi (3072 B/microframe) agar 640x480 YUY2 lancar 30 FPS penuh tanpa patah,
+        // dan otomatis turun ke altSetting lebih kecil bila port/USB Hub membatasi bandwidth.
+        if (negotiatedPayload in 1..3072) {
+            val sufficient = isoDesc.filter { it.effectiveMaxPacket >= negotiatedPayload }
+            val smaller = isoDesc.filter { it.effectiveMaxPacket < negotiatedPayload }
+            if (sufficient.isNotEmpty()) {
+                return sufficient + smaller
+            }
         }
-        // Pilih altSetting terkecil yang mencukupi bandwidth payload, lalu fallback ke altSetting lain
-        val sufficient = iso.filter { it.effectiveMaxPacket >= negotiatedPayload }
-        val smaller = iso.filter { it.effectiveMaxPacket < negotiatedPayload }.sortedByDescending { it.effectiveMaxPacket }
-        return if (sufficient.isNotEmpty()) {
-            sufficient + smaller
-        } else {
-            iso.sortedByDescending { it.effectiveMaxPacket }
-        }
+        return isoDesc
     }
 
     private fun parseUvcDescriptors(raw: ByteArray): ParsedUvcConfig? {
         var bcdUvc = 0x0100
         var vcIntf = -1
         var vsIntf = -1
+        var itId = -1
         var puId = -1
 
         var curIntfNum = -1
@@ -826,6 +866,11 @@ class UvcCameraEngine(
                         if (curSubClass == 0x01) {
                             if (subType == 0x01 && len >= 5) { // VC_HEADER
                                 bcdUvc = u16(raw, pos + 3)
+                            } else if (subType == 0x02 && len >= 8) { // VC_INPUT_TERMINAL (Camera Terminal = 0x0201)
+                                val termType = u16(raw, pos + 4)
+                                if (termType == 0x0201 || itId < 0) {
+                                    itId = raw[pos + 3].toInt() and 0xFF
+                                }
                             } else if (subType == 0x05 && len >= 5) { // VC_PROCESSING_UNIT
                                 puId = raw[pos + 3].toInt() and 0xFF
                             }
@@ -861,20 +906,20 @@ class UvcCameraEngine(
                                         var interval = getLe32(raw, pos + 21)
                                         val ivType = raw[pos + 25].toInt() and 0xFF
                                         if (ivType > 0) {
-                                            var bestIv = interval
+                                            var bestIv = 0
                                             for (k in 0 until ivType) {
                                                 val off = pos + 26 + k * 4
                                                 if (off + 4 <= pos + len) {
                                                     val iv = getLe32(raw, off)
-                                                    if (iv in 300_000..500_000) {
-                                                        bestIv = iv
-                                                        break
-                                                    } else if (bestIv <= 0 || (iv >= 300_000 && iv < bestIv)) {
+                                                    if (iv >= 300_000 && (bestIv == 0 || iv < bestIv)) {
                                                         bestIv = iv
                                                     }
                                                 }
                                             }
                                             if (bestIv > 0) interval = bestIv
+                                        } else if (pos + 30 <= pos + len) {
+                                            val minIv = getLe32(raw, pos + 26)
+                                            if (minIv >= 300_000) interval = minIv
                                         }
                                         if (interval <= 0) interval = 333333
                                         if (w in 160..1920 && h in 120..1200) {
@@ -935,6 +980,7 @@ class UvcCameraEngine(
             bcdUvc = bcdUvc,
             vcIntf = vcIntf,
             vsIntf = vsIntf,
+            itId = itId,
             puId = puId,
             modes = sortedModes,
             endpoints = endpoints

@@ -13,9 +13,9 @@
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
 
-#define NUM_ISO_URBS 12
-#define NUM_BULK_URBS 4
-#define MAX_URBS 12
+#define NUM_ISO_URBS 28
+#define NUM_BULK_URBS 6
+#define MAX_URBS 28
 #define MAX_URB_BYTES 16384
 
 #define FMT_MJPEG 0
@@ -68,8 +68,18 @@ typedef struct {
     int num_urbs;
     struct usbdevfs_urb *urbs[MAX_URBS];
     uint8_t *urb_bufs[MAX_URBS];
+
+    /* Triple-buffer pointer swap: USB reaper thread never blocks on conversion or UI */
     uint8_t *raw_frame;
+    uint8_t *ready_frame;
+    uint8_t *work_frame;
     size_t raw_cap;
+    size_t ready_len;
+    uint64_t ready_seq;
+    pthread_mutex_t frame_mtx;
+    pthread_cond_t frame_cond;
+    int sync_inited;
+
     uint8_t *out_ptr;
     size_t out_cap;
     jobject out_buf_ref;
@@ -77,7 +87,9 @@ typedef struct {
     jmethodID mid_on_frame;
     jmethodID mid_on_disconnected;
     pthread_t thread;
+    pthread_t deliver_thread;
     int thread_started;
+    int deliver_started;
 } UvcStreamCtx;
 
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -164,7 +176,6 @@ static void convert_nv12_to_rgba(const uint8_t *src, size_t src_len, uint8_t *ds
 
 static size_t prepare_mjpeg_frame(const uint8_t *src, size_t len, uint8_t *dst, size_t dst_cap) {
     if (len < 64) return 0;
-    /* Locate SOI (0xFF 0xD8) near beginning */
     size_t soi = 0;
     int found_soi = 0;
     size_t search_lim = len < 128 ? len - 1 : 128;
@@ -180,7 +191,6 @@ static size_t prepare_mjpeg_frame(const uint8_t *src, size_t len, uint8_t *dst, 
     const uint8_t *jpg = src + soi;
     size_t jpg_len = len - soi;
 
-    /* Check if DHT (0xFF 0xC4) exists before SOS (0xFF 0xDA) */
     int has_dht = 0;
     size_t sos_pos = 0;
     int found_sos = 0;
@@ -229,38 +239,86 @@ static size_t prepare_mjpeg_frame(const uint8_t *src, size_t len, uint8_t *dst, 
     }
 }
 
-static void deliver_frame(UvcStreamCtx *ctx, JNIEnv *env, size_t frame_len) {
+/* Zero-copy O(1) handoff from USB reaper thread to render/delivery thread */
+static void stage_completed_frame(UvcStreamCtx *ctx, size_t frame_len) {
     if (!ctx->running || frame_len == 0) return;
 
-    if (ctx->format_type == FMT_MJPEG) {
-        size_t out_len = prepare_mjpeg_frame(ctx->raw_frame, frame_len, ctx->out_ptr, ctx->out_cap);
-        if (out_len > 0) {
-            (*env)->CallVoidMethod(env, ctx->listener_ref, ctx->mid_on_frame, (jint)FMT_MJPEG, (jint)out_len);
-            if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
-        }
-    } else {
+    if (ctx->format_type != FMT_MJPEG) {
         size_t expected = (ctx->format_type == FMT_NV12)
             ? ((size_t)ctx->width * (size_t)ctx->height * 3) / 2
             : ((size_t)ctx->width * (size_t)ctx->height * 2);
-        /* Require at least 80% of uncompressed frame so initial partial sync packet is skipped */
-        if (frame_len < (expected * 80) / 100) return;
-        size_t rgba_bytes = (size_t)ctx->width * (size_t)ctx->height * 4;
-        if (rgba_bytes > ctx->out_cap) return;
-
-        if (ctx->format_type == FMT_NV12) {
-            convert_nv12_to_rgba(ctx->raw_frame, frame_len, ctx->out_ptr, ctx->width, ctx->height);
-        } else {
-            convert_yuy2_to_rgba(ctx->raw_frame, frame_len, ctx->out_ptr, ctx->width, ctx->height,
-                                 ctx->format_type == FMT_UYVY ? 1 : 0);
-        }
-        (*env)->CallVoidMethod(env, ctx->listener_ref, ctx->mid_on_frame, (jint)ctx->format_type, (jint)rgba_bytes);
-        if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+        /* Require >= 85% valid payload so corrupted partial frames never flicker */
+        if (frame_len < (expected * 85) / 100) return;
+    } else if (frame_len < 64) {
+        return;
     }
+
+    pthread_mutex_lock(&ctx->frame_mtx);
+    uint8_t *tmp = ctx->ready_frame;
+    ctx->ready_frame = ctx->raw_frame;
+    ctx->raw_frame = tmp;
+    ctx->ready_len = frame_len;
+    ctx->ready_seq++;
+    pthread_cond_signal(&ctx->frame_cond);
+    pthread_mutex_unlock(&ctx->frame_mtx);
+}
+
+static void *uvc_deliver_thread(void *arg) {
+    UvcStreamCtx *ctx = (UvcStreamCtx *)arg;
+    JNIEnv *env = NULL;
+    if ((*ctx->jvm)->AttachCurrentThread(ctx->jvm, &env, NULL) != JNI_OK || env == NULL) {
+        return NULL;
+    }
+
+    uint64_t seen_seq = 0;
+    while (ctx->running) {
+        size_t flen = 0;
+        pthread_mutex_lock(&ctx->frame_mtx);
+        while (ctx->running && ctx->ready_seq == seen_seq) {
+            pthread_cond_wait(&ctx->frame_cond, &ctx->frame_mtx);
+        }
+        if (!ctx->running) {
+            pthread_mutex_unlock(&ctx->frame_mtx);
+            break;
+        }
+        uint8_t *tmp = ctx->work_frame;
+        ctx->work_frame = ctx->ready_frame;
+        ctx->ready_frame = tmp;
+        flen = ctx->ready_len;
+        seen_seq = ctx->ready_seq;
+        pthread_mutex_unlock(&ctx->frame_mtx);
+
+        if (flen == 0 || !ctx->running) continue;
+
+        if (ctx->format_type == FMT_MJPEG) {
+            size_t out_len = prepare_mjpeg_frame(ctx->work_frame, flen, ctx->out_ptr, ctx->out_cap);
+            if (out_len > 0 && ctx->running) {
+                (*env)->CallVoidMethod(env, ctx->listener_ref, ctx->mid_on_frame, (jint)FMT_MJPEG, (jint)out_len);
+                if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+            }
+        } else {
+            size_t rgba_bytes = (size_t)ctx->width * (size_t)ctx->height * 4;
+            if (rgba_bytes <= ctx->out_cap) {
+                if (ctx->format_type == FMT_NV12) {
+                    convert_nv12_to_rgba(ctx->work_frame, flen, ctx->out_ptr, ctx->width, ctx->height);
+                } else {
+                    convert_yuy2_to_rgba(ctx->work_frame, flen, ctx->out_ptr, ctx->width, ctx->height,
+                                         ctx->format_type == FMT_UYVY ? 1 : 0);
+                }
+                if (ctx->running) {
+                    (*env)->CallVoidMethod(env, ctx->listener_ref, ctx->mid_on_frame, (jint)ctx->format_type, (jint)rgba_bytes);
+                    if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+                }
+            }
+        }
+    }
+
+    (*ctx->jvm)->DetachCurrentThread(ctx->jvm);
+    return NULL;
 }
 
 static void process_uvc_packet(
     UvcStreamCtx *ctx,
-    JNIEnv *env,
     const uint8_t *pkt,
     int actual_len,
     size_t *frame_len,
@@ -282,7 +340,7 @@ static void process_uvc_packet(
                           ctx->raw_frame[*frame_len - 2] == 0xFF &&
                           ctx->raw_frame[*frame_len - 1] == 0xD9);
         if (mjpeg_done || (max_expected > 0 && *frame_len >= max_expected)) {
-            if (!(*frame_err)) deliver_frame(ctx, env, *frame_len);
+            if (!(*frame_err)) stage_completed_frame(ctx, *frame_len);
             *frame_len = 0;
             *frame_err = 0;
         }
@@ -303,7 +361,7 @@ static void process_uvc_packet(
 
     if (*last_fid != -1 && fid != *last_fid) {
         if (*frame_len > 0 && !(*frame_err)) {
-            deliver_frame(ctx, env, *frame_len);
+            stage_completed_frame(ctx, *frame_len);
         }
         *frame_len = 0;
         *frame_err = 0;
@@ -322,7 +380,7 @@ static void process_uvc_packet(
 
     if ((eof || (max_expected > 0 && *frame_len >= max_expected)) && *frame_len > 0) {
         if (!(*frame_err)) {
-            deliver_frame(ctx, env, *frame_len);
+            stage_completed_frame(ctx, *frame_len);
         }
         *frame_len = 0;
         *frame_err = 0;
@@ -363,7 +421,7 @@ static void *uvc_stream_thread(void *arg) {
                 disconnected = 1;
                 break;
             }
-            usleep(2000);
+            usleep(1000);
             continue;
         }
         err_streak = 0;
@@ -371,7 +429,7 @@ static void *uvc_stream_thread(void *arg) {
 
         if (ctx->is_bulk) {
             if (urb->status == 0 && urb->actual_length > 0) {
-                process_uvc_packet(ctx, env, (const uint8_t *)urb->buffer, urb->actual_length,
+                process_uvc_packet(ctx, (const uint8_t *)urb->buffer, urb->actual_length,
                                    &frame_len, &last_fid, &frame_err, max_expected);
             }
         } else {
@@ -382,7 +440,7 @@ static void *uvc_stream_thread(void *arg) {
                 int act_len = urb->iso_frame_desc[i].actual_length;
                 int status = urb->iso_frame_desc[i].status;
                 if (status == 0 && act_len > 0) {
-                    process_uvc_packet(ctx, env, base + offset, act_len,
+                    process_uvc_packet(ctx, base + offset, act_len,
                                        &frame_len, &last_fid, &frame_err, max_expected);
                 }
                 urb->iso_frame_desc[i].status = 0;
@@ -406,6 +464,9 @@ static void *uvc_stream_thread(void *arg) {
 
     if (disconnected && ctx->running) {
         ctx->running = 0;
+        pthread_mutex_lock(&ctx->frame_mtx);
+        pthread_cond_broadcast(&ctx->frame_cond);
+        pthread_mutex_unlock(&ctx->frame_mtx);
         (*env)->CallVoidMethod(env, ctx->listener_ref, ctx->mid_on_disconnected);
         if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
     }
@@ -418,6 +479,12 @@ static void cleanup_ctx(JNIEnv *env, UvcStreamCtx *ctx) {
     if (!ctx) return;
     ctx->running = 0;
 
+    if (ctx->sync_inited) {
+        pthread_mutex_lock(&ctx->frame_mtx);
+        pthread_cond_broadcast(&ctx->frame_cond);
+        pthread_mutex_unlock(&ctx->frame_mtx);
+    }
+
     for (int i = 0; i < ctx->num_urbs; i++) {
         if (ctx->urbs[i]) {
             ioctl(ctx->fd, USBDEVFS_DISCARDURB, ctx->urbs[i]);
@@ -427,6 +494,10 @@ static void cleanup_ctx(JNIEnv *env, UvcStreamCtx *ctx) {
     if (ctx->thread_started) {
         pthread_join(ctx->thread, NULL);
         ctx->thread_started = 0;
+    }
+    if (ctx->deliver_started) {
+        pthread_join(ctx->deliver_thread, NULL);
+        ctx->deliver_started = 0;
     }
 
     /* Drain any discarded URBs remaining in kernel completion queue before freeing */
@@ -447,6 +518,14 @@ static void cleanup_ctx(JNIEnv *env, UvcStreamCtx *ctx) {
         free(ctx->urb_bufs[i]);
     }
     free(ctx->raw_frame);
+    free(ctx->ready_frame);
+    free(ctx->work_frame);
+
+    if (ctx->sync_inited) {
+        pthread_cond_destroy(&ctx->frame_cond);
+        pthread_mutex_destroy(&ctx->frame_mtx);
+        ctx->sync_inited = 0;
+    }
 
     if (env) {
         if (ctx->listener_ref) (*env)->DeleteGlobalRef(env, ctx->listener_ref);
@@ -574,6 +653,10 @@ Java_com_mikroskopcam_app_UvcNative_nativeStartStream(
         return -ENOMEM;
     }
 
+    pthread_mutex_init(&ctx->frame_mtx, NULL);
+    pthread_cond_init(&ctx->frame_cond, NULL);
+    ctx->sync_inited = 1;
+
     (*env)->GetJavaVM(env, &ctx->jvm);
     ctx->fd = fd;
     ctx->vs_intf = vsIntf;
@@ -585,7 +668,9 @@ Java_com_mikroskopcam_app_UvcNative_nativeStartStream(
     ctx->out_cap = (size_t)out_cap;
     ctx->raw_cap = (size_t)width * (size_t)height * 3 + 65536;
     ctx->raw_frame = (uint8_t *)malloc(ctx->raw_cap);
-    if (!ctx->raw_frame) {
+    ctx->ready_frame = (uint8_t *)malloc(ctx->raw_cap);
+    ctx->work_frame = (uint8_t *)malloc(ctx->raw_cap);
+    if (!ctx->raw_frame || !ctx->ready_frame || !ctx->work_frame) {
         cleanup_ctx(env, ctx);
         pthread_mutex_unlock(&g_lock);
         return -ENOMEM;
@@ -652,6 +737,13 @@ Java_com_mikroskopcam_app_UvcNative_nativeStartStream(
     }
 
     ctx->running = 1;
+    if (pthread_create(&ctx->deliver_thread, NULL, uvc_deliver_thread, ctx) != 0) {
+        cleanup_ctx(env, ctx);
+        pthread_mutex_unlock(&g_lock);
+        return -EAGAIN;
+    }
+    ctx->deliver_started = 1;
+
     if (pthread_create(&ctx->thread, NULL, uvc_stream_thread, ctx) != 0) {
         cleanup_ctx(env, ctx);
         pthread_mutex_unlock(&g_lock);
@@ -660,8 +752,8 @@ Java_com_mikroskopcam_app_UvcNative_nativeStartStream(
     ctx->thread_started = 1;
     g_ctx = ctx;
     pthread_mutex_unlock(&g_lock);
-    LOGI("UVC stream started: %dx%d fmt=%d alt=%d ep=0x%02X pkt=%d",
-         width, height, formatType, altSetting, epAddr, pkt_size);
+    LOGI("UVC 30fps stream started: %dx%d fmt=%d alt=%d ep=0x%02X pkt=%d urbs=%d",
+         width, height, formatType, altSetting, epAddr, pkt_size, submitted_ok);
     return 0;
 }
 
