@@ -3,6 +3,7 @@
 #include <android/log.h>
 #include <linux/usbdevice_fs.h>
 #include <sys/ioctl.h>
+#include <sys/resource.h>
 #include <errno.h>
 #include <pthread.h>
 #include <stdint.h>
@@ -14,10 +15,12 @@
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
 
-#define NUM_ISO_URBS 32
+/* 24 URBs x 32 microframes (98KB) = 96ms kernel DMA cushion agar YUY2 HD bebas drop paket di Android OTG */
+#define NUM_ISO_URBS 24
 #define NUM_BULK_URBS 8
-#define MAX_URBS 32
-#define MAX_URB_BYTES 24576
+#define MAX_URBS 24
+#define MAX_ISO_URB_BYTES 98304
+#define MAX_BULK_URB_BYTES 32768
 
 #define FMT_MJPEG 0
 #define FMT_YUY2  1
@@ -71,7 +74,7 @@ typedef struct {
     struct usbdevfs_urb *urbs[MAX_URBS];
     uint8_t *urb_bufs[MAX_URBS];
 
-    /* Triple-buffer pointer swap: USB reaper thread never blocks on conversion or UI */
+    /* Triple-buffer pointer swap */
     uint8_t *raw_frame;
     uint8_t *ready_frame;
     uint8_t *work_frame;
@@ -107,42 +110,62 @@ static inline uint8_t clamp_u8(int v) {
     return (uint8_t)v;
 }
 
+/*
+ * Konversi YUY2/UYVY 4:2:2 ke RGBA dengan Interpolasi Chroma Horizontal Halus
+ * agar tepi kaki IC logam bebas kotak-kotak warna kasar.
+ */
 static void convert_yuy2_to_rgba(const uint8_t *src, size_t src_len, uint8_t *dst, int width, int height, int is_uyvy) {
-    size_t total_pairs = (size_t)(width * height) / 2;
-    size_t avail_pairs = src_len / 4;
-    size_t pairs = avail_pairs < total_pairs ? avail_pairs : total_pairs;
+    size_t expected = (size_t)width * (size_t)height * 2;
+    if (src_len < expected || width < 2 || height < 1) return;
 
-    const uint8_t *s = src;
-    uint8_t *d = dst;
-    for (size_t i = 0; i < pairs; i++) {
-        int y0, u, y1, v;
-        if (is_uyvy) {
-            u  = (int)s[0] - 128;
-            y0 = (int)s[1];
-            v  = (int)s[2] - 128;
-            y1 = (int)s[3];
-        } else {
-            y0 = (int)s[0];
-            u  = (int)s[1] - 128;
-            y1 = (int)s[2];
-            v  = (int)s[3] - 128;
+    int pairs_per_row = width / 2;
+    for (int row = 0; row < height; row++) {
+        const uint8_t *s = src + (size_t)row * (size_t)width * 2;
+        uint8_t *d = dst + (size_t)row * (size_t)width * 4;
+
+        for (int p = 0; p < pairs_per_row; p++) {
+            int y0, u0, y1, v0;
+            if (is_uyvy) {
+                u0 = (int)s[0] - 128;
+                y0 = (int)s[1];
+                v0 = (int)s[2] - 128;
+                y1 = (int)s[3];
+            } else {
+                y0 = (int)s[0];
+                u0 = (int)s[1] - 128;
+                y1 = (int)s[2];
+                v0 = (int)s[3] - 128;
+            }
+
+            int u1 = u0;
+            int v1 = v0;
+            if (p + 1 < pairs_per_row) {
+                int un = is_uyvy ? ((int)s[4] - 128) : ((int)s[5] - 128);
+                int vn = is_uyvy ? ((int)s[6] - 128) : ((int)s[7] - 128);
+                u1 = (u0 + un) >> 1;
+                v1 = (v0 + vn) >> 1;
+            }
+            s += 4;
+
+            int r0 = (359 * v0) >> 8;
+            int g0 = (88 * u0 + 183 * v0) >> 8;
+            int b0 = (454 * u0) >> 8;
+
+            d[0] = clamp_u8(y0 + r0);
+            d[1] = clamp_u8(y0 - g0);
+            d[2] = clamp_u8(y0 + b0);
+            d[3] = 255;
+
+            int r1 = (359 * v1) >> 8;
+            int g1 = (88 * u1 + 183 * v1) >> 8;
+            int b1 = (454 * u1) >> 8;
+
+            d[4] = clamp_u8(y1 + r1);
+            d[5] = clamp_u8(y1 - g1);
+            d[6] = clamp_u8(y1 + b1);
+            d[7] = 255;
+            d += 8;
         }
-        s += 4;
-
-        int r_uv = (359 * v) >> 8;
-        int g_uv = (88 * u + 183 * v) >> 8;
-        int b_uv = (454 * u) >> 8;
-
-        d[0] = clamp_u8(y0 + r_uv);
-        d[1] = clamp_u8(y0 - g_uv);
-        d[2] = clamp_u8(y0 + b_uv);
-        d[3] = 255;
-
-        d[4] = clamp_u8(y1 + r_uv);
-        d[5] = clamp_u8(y1 - g_uv);
-        d[6] = clamp_u8(y1 + b_uv);
-        d[7] = 255;
-        d += 8;
     }
 }
 
@@ -198,7 +221,6 @@ static size_t prepare_mjpeg_frame(const uint8_t *src, size_t len, uint8_t *dst, 
     size_t jpg_len = len - soi;
     if (jpg_len < 64) return 0;
 
-    /* Pastikan penanda akhir frame JPEG (EOI 0xFF 0xD9) ada agar gambar separuh tidak bocor */
     int found_eoi = 0;
     size_t tail_scan = jpg_len > 64 ? 64 : jpg_len - 2;
     for (size_t back = 2; back <= tail_scan; back++) {
@@ -259,7 +281,7 @@ static size_t prepare_mjpeg_frame(const uint8_t *src, size_t len, uint8_t *dst, 
     }
 }
 
-/* Zero-copy O(1) handoff from USB reaper thread to render/delivery thread */
+/* Handoff hanya frame 100% utuh dan presisi ukuran byte-nya */
 static void stage_completed_frame(UvcStreamCtx *ctx, size_t frame_len) {
     if (!ctx->running || frame_len == 0) return;
 
@@ -267,9 +289,8 @@ static void stage_completed_frame(UvcStreamCtx *ctx, size_t frame_len) {
         size_t expected = (ctx->format_type == FMT_NV12)
             ? ((size_t)ctx->width * (size_t)ctx->height * 3) / 2
             : ((size_t)ctx->width * (size_t)ctx->height * 2);
-        /* Wajib 100% utuh agar piksel YUY2/NV12 tidak pernah bergeser menimbulkan garis belang! */
-        if (frame_len < expected) return;
-        frame_len = expected;
+        /* WAJIB sama persis (== expected) agar penggabungan 2 frame cacat (pink/hijau) mustahil lolos! */
+        if (frame_len != expected) return;
     } else if (frame_len < 128) {
         return;
     }
@@ -290,6 +311,7 @@ static void *uvc_deliver_thread(void *arg) {
     if ((*ctx->jvm)->AttachCurrentThread(ctx->jvm, &env, NULL) != JNI_OK || env == NULL) {
         return NULL;
     }
+    setpriority(PRIO_PROCESS, 0, -6);
 
     uint64_t seen_seq = 0;
     while (ctx->running) {
@@ -344,32 +366,44 @@ static void *uvc_deliver_thread(void *arg) {
     return NULL;
 }
 
+/*
+ * State machine perakit paket UVC presisi tinggi:
+ * - frame_state: 0 = merakit normal, 1 = cacat/error (buang sampai FID baru/EOF), 2 = sudah di-stage tepat ukuran
+ */
 static void process_uvc_packet(
     UvcStreamCtx *ctx,
     const uint8_t *pkt,
     int actual_len,
     size_t *frame_len,
     int *last_fid,
-    int *frame_err,
+    int *frame_state,
     size_t max_expected
 ) {
     if (actual_len < 2) return;
     uint8_t hdr_len = pkt[0];
     uint8_t hdr_info = pkt[1];
 
-    /* Handle Bulk continuation chunks inside multi-URB payload transfers */
+    /* Handle Bulk continuation chunks */
     if (ctx->is_bulk && *frame_len > 0 && (hdr_len < 2 || hdr_len > 12 || (hdr_info & 0x80) == 0)) {
-        if (!(*frame_err) && *frame_len + (size_t)actual_len <= ctx->raw_cap) {
-            memcpy(ctx->raw_frame + *frame_len, pkt, (size_t)actual_len);
-            *frame_len += (size_t)actual_len;
+        if (*frame_state == 0) {
+            if (max_expected > 0 && *frame_len + (size_t)actual_len > max_expected) {
+                *frame_state = 1;
+            } else if (*frame_len + (size_t)actual_len <= ctx->raw_cap) {
+                memcpy(ctx->raw_frame + *frame_len, pkt, (size_t)actual_len);
+                *frame_len += (size_t)actual_len;
+            } else {
+                *frame_state = 1;
+            }
         }
         int mjpeg_done = (ctx->format_type == FMT_MJPEG && *frame_len >= 4 &&
                           ctx->raw_frame[*frame_len - 2] == 0xFF &&
                           ctx->raw_frame[*frame_len - 1] == 0xD9);
-        if (mjpeg_done || (max_expected > 0 && *frame_len >= max_expected)) {
-            if (!(*frame_err)) stage_completed_frame(ctx, *frame_len);
+        if (mjpeg_done || (max_expected > 0 && *frame_len == max_expected)) {
+            if (*frame_state == 0) {
+                stage_completed_frame(ctx, *frame_len);
+                *frame_state = 2;
+            }
             *frame_len = 0;
-            *frame_err = 0;
         }
         return;
     }
@@ -378,42 +412,64 @@ static void process_uvc_packet(
         return;
     }
 
-    if (hdr_info & 0x40) { /* UVC_STREAM_ERR */
-        *frame_err = 1;
-        return;
-    }
-
     int fid = hdr_info & 0x01;
     int eof = (hdr_info & 0x02) != 0;
 
+    /* Pergantian FID menandakan awal frame baru */
     if (*last_fid != -1 && fid != *last_fid) {
-        if (*frame_len > 0 && !(*frame_err)) {
-            stage_completed_frame(ctx, *frame_len);
+        if (*frame_state == 0 && *frame_len > 0) {
+            if (ctx->format_type == FMT_MJPEG || *frame_len == max_expected) {
+                stage_completed_frame(ctx, *frame_len);
+            }
         }
         *frame_len = 0;
-        *frame_err = 0;
+        *frame_state = 0;
     }
     *last_fid = fid;
 
+    if (hdr_info & 0x40) { /* UVC_STREAM_ERR */
+        *frame_state = 1;
+        if (eof) {
+            *frame_len = 0;
+            *frame_state = 0;
+            *last_fid = fid ^ 1;
+        }
+        return;
+    }
+
     int payload_len = actual_len - (int)hdr_len;
-    if (payload_len > 0 && !(*frame_err)) {
-        if (*frame_len + (size_t)payload_len <= ctx->raw_cap) {
+    if (payload_len > 0 && *frame_state == 0) {
+        if (max_expected > 0 && *frame_len + (size_t)payload_len > max_expected) {
+            /* Overflow melebihi ukuran 1 frame (EOF sebelumnya hilang) -> tolak agar tidak belang! */
+            *frame_state = 1;
+        } else if (*frame_len + (size_t)payload_len <= ctx->raw_cap) {
             memcpy(ctx->raw_frame + *frame_len, pkt + hdr_len, (size_t)payload_len);
             *frame_len += (size_t)payload_len;
         } else {
-            *frame_err = 1;
+            *frame_state = 1;
         }
     }
 
-    if ((eof || (max_expected > 0 && *frame_len >= max_expected)) && *frame_len > 0) {
-        if (!(*frame_err)) {
-            stage_completed_frame(ctx, *frame_len);
-        }
+    /* Jika frame uncompressed sudah genap 100% ukuran byte-nya, segera kirim ke render */
+    if (*frame_state == 0 && max_expected > 0 && *frame_len == max_expected) {
+        stage_completed_frame(ctx, *frame_len);
         *frame_len = 0;
-        *frame_err = 0;
+        *frame_state = eof ? 0 : 2;
         if (eof) {
             *last_fid = fid ^ 1;
         }
+        return;
+    }
+
+    if (eof) {
+        if (*frame_state == 0 && *frame_len > 0) {
+            if (ctx->format_type == FMT_MJPEG || *frame_len == max_expected) {
+                stage_completed_frame(ctx, *frame_len);
+            }
+        }
+        *frame_len = 0;
+        *frame_state = 0;
+        *last_fid = fid ^ 1;
     }
 }
 
@@ -423,10 +479,12 @@ static void *uvc_stream_thread(void *arg) {
     if ((*ctx->jvm)->AttachCurrentThread(ctx->jvm, &env, NULL) != JNI_OK || env == NULL) {
         return NULL;
     }
+    /* Prioritas tinggi agar pembacaan paket Isochronous tidak terlambat oleh beban UI Android */
+    setpriority(PRIO_PROCESS, 0, -14);
 
     size_t frame_len = 0;
     int last_fid = -1;
-    int frame_err = 0;
+    int frame_state = 0;
     int err_streak = 0;
     int disconnected = 0;
 
@@ -448,7 +506,7 @@ static void *uvc_stream_thread(void *arg) {
                 disconnected = 1;
                 break;
             }
-            usleep(1500);
+            usleep(1200);
             continue;
         }
         err_streak = 0;
@@ -457,9 +515,9 @@ static void *uvc_stream_thread(void *arg) {
         if (ctx->is_bulk) {
             if (urb->status == 0 && urb->actual_length > 0) {
                 process_uvc_packet(ctx, (const uint8_t *)urb->buffer, urb->actual_length,
-                                   &frame_len, &last_fid, &frame_err, max_expected);
-            } else if (urb->status != 0) {
-                frame_err = 1;
+                                   &frame_len, &last_fid, &frame_state, max_expected);
+            } else if (urb->status != 0 && frame_len > 0) {
+                frame_state = 1;
             }
         } else {
             uint8_t *base = (uint8_t *)urb->buffer;
@@ -468,12 +526,14 @@ static void *uvc_stream_thread(void *arg) {
                 int pkt_stride = urb->iso_frame_desc[i].length;
                 int act_len = urb->iso_frame_desc[i].actual_length;
                 int status = urb->iso_frame_desc[i].status;
-                if (status == 0 && act_len > 0) {
+                if (status != 0) {
+                    /* Tangkap SEMUA microframe error termasuk saat act_len == 0 agar Y/U/V tidak pernah geser! */
+                    if (frame_len > 0 && frame_state == 0) {
+                        frame_state = 1;
+                    }
+                } else if (act_len > 0) {
                     process_uvc_packet(ctx, base + offset, act_len,
-                                       &frame_len, &last_fid, &frame_err, max_expected);
-                } else if (status != 0 && act_len > 0) {
-                    /* Paket terkena gangguan sesaat kabel OTG -> buang frame ini agar tidak belang */
-                    frame_err = 1;
+                                       &frame_len, &last_fid, &frame_state, max_expected);
                 }
                 urb->iso_frame_desc[i].status = 0;
                 urb->iso_frame_desc[i].actual_length = 0;
@@ -532,7 +592,6 @@ static void cleanup_ctx(JNIEnv *env, UvcStreamCtx *ctx) {
         ctx->deliver_started = 0;
     }
 
-    /* Drain any discarded URBs remaining in kernel completion queue before freeing */
     for (int k = 0; k < MAX_URBS * 2; k++) {
         struct usbdevfs_urb *reaped = NULL;
         if (ioctl(ctx->fd, USBDEVFS_REAPURBNDELAY, &reaped) < 0) break;
@@ -717,9 +776,9 @@ Java_com_mikroskopcam_app_UvcNative_nativeStartStream(
 
     int pkt_size = maxPacketSize > 0 ? maxPacketSize : 1024;
     if (pkt_size > 3072) pkt_size = 3072;
-    int pkts_per_urb = MAX_URB_BYTES / pkt_size;
-    if (pkts_per_urb < 4) pkts_per_urb = 4;
-    if (pkts_per_urb > 32) pkts_per_urb = 32;
+    int pkts_per_urb = MAX_ISO_URB_BYTES / pkt_size;
+    if (pkts_per_urb < 8) pkts_per_urb = 8;
+    if (pkts_per_urb > 64) pkts_per_urb = 64;
 
     ctx->num_urbs = ctx->is_bulk ? NUM_BULK_URBS : NUM_ISO_URBS;
     int submitted_ok = 0;
@@ -728,7 +787,7 @@ Java_com_mikroskopcam_app_UvcNative_nativeStartStream(
     for (int i = 0; i < ctx->num_urbs; i++) {
         size_t urb_struct_sz = sizeof(struct usbdevfs_urb) +
             (ctx->is_bulk ? 0 : (size_t)pkts_per_urb * sizeof(struct usbdevfs_iso_packet_desc));
-        size_t buf_sz = ctx->is_bulk ? MAX_URB_BYTES : (size_t)(pkts_per_urb * pkt_size);
+        size_t buf_sz = ctx->is_bulk ? MAX_BULK_URB_BYTES : (size_t)(pkts_per_urb * pkt_size);
 
         struct usbdevfs_urb *urb = (struct usbdevfs_urb *)calloc(1, urb_struct_sz);
         uint8_t *ubuf = (uint8_t *)calloc(1, buf_sz);
@@ -785,8 +844,8 @@ Java_com_mikroskopcam_app_UvcNative_nativeStartStream(
     ctx->thread_started = 1;
     g_ctx = ctx;
     pthread_mutex_unlock(&g_lock);
-    LOGI("UVC stream #%d started: %dx%d fmt=%d alt=%d ep=0x%02X pkt=%d urbs=%d",
-         (int)streamId, width, height, formatType, altSetting, epAddr, pkt_size, submitted_ok);
+    LOGI("UVC stream #%d started: %dx%d fmt=%d alt=%d ep=0x%02X pkt=%d pkts/urb=%d urbs=%d",
+         (int)streamId, width, height, formatType, altSetting, epAddr, pkt_size, pkts_per_urb, submitted_ok);
     return 0;
 }
 
@@ -801,10 +860,6 @@ Java_com_mikroskopcam_app_UvcNative_nativeStopStream(JNIEnv *env, jclass clazz) 
     pthread_mutex_unlock(&g_lock);
 }
 
-/*
- * Fast 3x3 Edge-Coring Unsharp Mask untuk mempertegas kaki IC, pad BGA, dan jalur PCB
- * tanpa membesarkan bintik noise pada area bayangan/meja.
- */
 JNIEXPORT void JNICALL
 Java_com_mikroskopcam_app_UvcNative_nativeSharpenBitmap(
     JNIEnv *env, jclass clazz, jobject bitmap, jint strength
@@ -824,8 +879,7 @@ Java_com_mikroskopcam_app_UvcNative_nativeSharpenBitmap(
 
     int gain = (int)strength;
     if (gain > 100) gain = 100;
-    /* Skala penguatan 0..192 (128 = 0.5x Laplacian) */
-    int k = (gain * 180) / 100;
+    int k = (gain * 185) / 100;
     size_t stride = info.stride;
     size_t row_bytes = (size_t)info.width * 4;
     size_t need_cap = row_bytes * 2;
@@ -859,15 +913,13 @@ Java_com_mikroskopcam_app_UvcNative_nativeSharpenBitmap(
                 int c_g = curr[idx + 1];
                 int c_b = curr[idx + 2];
 
-                /* Hitung tepi berdasarkan kanal Hijau (luminansi paling bersih pada sensor Bayer CMOS) */
                 int lap_g = (c_g << 2) - prev[idx + 1] - next_row[idx + 1] - curr[idx - 3] - curr[idx + 5];
                 int abs_lap = lap_g < 0 ? -lap_g : lap_g;
 
-                /* Deadband noise coring: abaikan bintik noise kecil (< 20), pertegas tepi nyata kaki IC */
-                if (abs_lap > 20) {
+                if (abs_lap > 18) {
                     int boost = (lap_g * k) >> 8;
-                    if (boost > 48) boost = 48;
-                    if (boost < -48) boost = -48;
+                    if (boost > 52) boost = 52;
+                    if (boost < -52) boost = -52;
                     dst_row[idx]     = clamp_u8(c_r + boost);
                     dst_row[idx + 1] = clamp_u8(c_g + boost);
                     dst_row[idx + 2] = clamp_u8(c_b + boost);

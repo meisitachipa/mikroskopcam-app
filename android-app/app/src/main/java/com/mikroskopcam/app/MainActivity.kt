@@ -85,7 +85,7 @@ class MainActivity : AppCompatActivity() {
     private var savedContrast = 108
     private var savedUsbExposure = 95
     private var savedAntiGlare = true
-    private var savedUsbFitMode = true
+    private var savedUsbFitMode = false
 
     private var speedZoom = 45
     private var speedFocus = 28
@@ -1701,12 +1701,12 @@ class MainActivity : AppCompatActivity() {
 
     private fun loadSavedPrefs() {
         val sp = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
-        savedUvcModeKey = sp.getString("uvc_mode_key", "AUTO") ?: "AUTO"
+        savedUvcModeKey = sp.getString("uvc_mode_key_v2", "AUTO") ?: "AUTO"
         savedSharpness = sp.getInt("uvc_sharpness", 65).coerceIn(0, 100)
         savedContrast = sp.getInt("uvc_contrast", 108).coerceIn(50, 150)
         savedUsbExposure = sp.getInt("uvc_exposure", 95).coerceIn(50, 150)
         savedAntiGlare = sp.getBoolean("uvc_anti_glare", true)
-        savedUsbFitMode = sp.getBoolean("uvc_fit_mode", true)
+        savedUsbFitMode = sp.getBoolean("uvc_fit_mode_v2", false)
 
         speedZoom = sp.getInt("speed_zoom", 45).coerceIn(1, 100)
         speedFocus = sp.getInt("speed_focus", 28).coerceIn(1, 100)
@@ -1730,12 +1730,12 @@ class MainActivity : AppCompatActivity() {
 
     private fun savePrefs() {
         getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
-            .putString("uvc_mode_key", savedUvcModeKey)
+            .putString("uvc_mode_key_v2", savedUvcModeKey)
             .putInt("uvc_sharpness", savedSharpness)
             .putInt("uvc_contrast", savedContrast)
             .putInt("uvc_exposure", savedUsbExposure)
             .putBoolean("uvc_anti_glare", savedAntiGlare)
-            .putBoolean("uvc_fit_mode", savedUsbFitMode)
+            .putBoolean("uvc_fit_mode_v2", savedUsbFitMode)
             .putInt("speed_zoom", speedZoom)
             .putInt("speed_focus", speedFocus)
             .putInt("drive_mode", currentDriveMode)

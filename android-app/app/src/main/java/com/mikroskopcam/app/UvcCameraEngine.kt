@@ -161,6 +161,15 @@ class UvcCameraEngine(
     @Volatile
     private var activeStreamId: Int = 0
 
+    @Volatile
+    private var sessionValidFrames: Int = 0
+
+    @Volatile
+    private var firstFramesConfirmed: Boolean = false
+
+    private var activeModeKey: String = ""
+    private val failedModeKeys = HashSet<String>()
+
     private var usbConnection: UsbDeviceConnection? = null
     private var activeVcIntf: Int = -1
     private var activeVsIntf: Int = -1
@@ -194,7 +203,7 @@ class UvcCameraEngine(
         private set
     val maxZoomFactor: Float = 6.0f
 
-    var fitFullFrame: Boolean = true
+    var fitFullFrame: Boolean = false
         private set
 
     var userRotationDeg: Int = 0
@@ -332,6 +341,7 @@ class UvcCameraEngine(
             when (intent.action) {
                 UsbManager.ACTION_USB_DEVICE_ATTACHED -> {
                     deniedDeviceId = -1
+                    failedModeKeys.clear()
                     // Tunggu 280ms agar Android menerapkan auto-grant izin dari device_filter.xml tanpa pop-up ganda!
                     if (!isStreaming) {
                         emitPhase(
@@ -462,6 +472,7 @@ class UvcCameraEngine(
         if (manualTrigger) {
             deniedDeviceId = -1
             permissionPendingDeviceId = -1
+            failedModeKeys.clear()
         }
 
         // Pastikan izin runtime CAMERA sudah aktif (wajib di Android 9-16 untuk membuka kamera UVC)
@@ -542,8 +553,13 @@ class UvcCameraEngine(
 
     fun selectVideoMode(modeKey: String) {
         val normalized = modeKey.ifBlank { "AUTO" }
-        if (preferredModeKey == normalized && isStreaming) return
+        if (preferredModeKey == normalized && isStreaming && firstFramesConfirmed) return
         preferredModeKey = normalized
+        if (normalized == "AUTO") {
+            failedModeKeys.clear()
+        } else {
+            failedModeKeys.remove(normalized)
+        }
         if (!activeSessionEnabled) return
 
         val uvcDevice = usbManager.deviceList.values.firstOrNull { isUvcCameraDevice(it) }
@@ -560,10 +576,10 @@ class UvcCameraEngine(
 
     private fun openUvcDevice(device: UsbDevice, forceReopen: Boolean = false) {
         if (!activeSessionEnabled) return
-        if (isStreaming && activeDeviceId == device.deviceId && !forceReopen) return
+        if (isStreaming && firstFramesConfirmed && activeDeviceId == device.deviceId && !forceReopen) return
 
         closeUvcInternal(notifyIdle = false)
-        emitPhase(UvcConnPhase.CONNECTING, "Membuka jalur kamera HD & mengonfigurasi ISP...")
+        emitPhase(UvcConnPhase.CONNECTING, "Membuka jalur kamera & menyinkronkan resolusi stabil...")
 
         val conn = usbManager.openDevice(device)
         if (conn == null) {
@@ -595,20 +611,24 @@ class UvcCameraEngine(
             return
         }
 
-        // Bangun daftar pilihan resolusi unik yang tersedia di chip kamera ini
         val modeOptions = buildModeOptionList(parsed.modes)
         cachedModeOptions = modeOptions
 
-        // Susun urutan kandidat mode: utamakan mode pilihan user terlebih dahulu, lalu fallback ke AUTO HD terbaik
-        val orderedModes = if (preferredModeKey != "AUTO") {
-            val chosen = parsed.modes.filter { it.key == preferredModeKey }
-            val others = parsed.modes.filter { it.key != preferredModeKey }
-            chosen + others
-        } else {
+        // Filter keluar mode yang terbukti melebihi batas bandwidth kabel OTG sesi ini
+        val nonFailed = parsed.modes.filter { it.key !in failedModeKeys }
+        val pool = nonFailed.ifEmpty {
+            failedModeKeys.clear()
             parsed.modes
         }
 
-        // Terapkan setelan awal anti-flicker 50Hz & ISP kamera
+        val orderedModes = if (preferredModeKey != "AUTO") {
+            val chosen = pool.filter { it.key == preferredModeKey }
+            val others = pool.filter { it.key != preferredModeKey }
+            chosen + others
+        } else {
+            pool
+        }
+
         applyHardwareIspSettings(fd, parsed.vcIntf, parsed.itId, parsed.puId)
 
         for (mode in orderedModes) {
@@ -654,6 +674,10 @@ class UvcCameraEngine(
                     )
                     if (rc == 0) {
                         activeStreamId = newStreamId
+                        activeModeKey = mode.key
+                        sessionValidFrames = 0
+                        firstFramesConfirmed = false
+
                         usbConnection = conn
                         activeDeviceId = device.deviceId
                         activeVcIntf = parsed.vcIntf
@@ -671,17 +695,26 @@ class UvcCameraEngine(
                         liveFrameMs = 0f
                         isStreaming = true
 
-                        // Terapkan kembali ketajaman, kontras, dan cahaya setelah stream berjalan
                         applyHardwareIspSettings(fd, parsed.vcIntf, parsed.itId, parsed.puId)
+                        emitPhase(
+                            UvcConnPhase.CONNECTING,
+                            "Menguji kestabilan gambar ${mode.width}×${mode.height} ${mode.formatName}..."
+                        )
 
-                        mainHandler.post {
-                            if (!activeSessionEnabled || activeStreamId != newStreamId) return@post
-                            configureTransform(textureView.width, textureView.height)
-                            currentPhase = UvcConnPhase.STREAMING
-                            currentDetailMsg = "${activeDeviceName} • ${mode.width}×${mode.height} ${mode.formatName}"
-                            publishStatus()
-                            onMessage("${activeDeviceName} • ${mode.width}×${mode.height} ${mode.formatName}")
-                        }
+                        // Pengawas Frame Nyata (1.7 detik): jika resolusi ini macet/terpotong di kabel OTG, otomatis turun ke resolusi stabil!
+                        mainHandler.postDelayed({
+                            if (activeSessionEnabled && activeStreamId == newStreamId && !firstFramesConfirmed) {
+                                failedModeKeys.add(mode.key)
+                                if (preferredModeKey == mode.key) {
+                                    preferredModeKey = "AUTO"
+                                    onMessage("OTG tidak kuat ${mode.width}×${mode.height}, beralih ke resolusi stabil")
+                                }
+                                val curDev = usbManager.deviceList.values.firstOrNull { isUvcCameraDevice(it) }
+                                if (curDev != null && usbManager.hasPermission(curDev)) {
+                                    openUvcDevice(curDev, forceReopen = true)
+                                }
+                            }
+                        }, 1750L)
                         return
                     }
                 }
@@ -759,6 +792,8 @@ class UvcCameraEngine(
     private fun closeUvcInternal(notifyIdle: Boolean) {
         activeStreamId = streamSeqGen.incrementAndGet()
         isStreaming = false
+        firstFramesConfirmed = false
+        sessionValidFrames = 0
         liveFps = 0f
         liveFrameMs = 0f
         UvcNative.nativeStopStream()
@@ -873,6 +908,21 @@ class UvcCameraEngine(
         }
 
         val finalBmp = renderedBmp ?: return
+
+        val cnt = ++sessionValidFrames
+        if (!firstFramesConfirmed && cnt >= 2) {
+            firstFramesConfirmed = true
+            val confirmedId = streamId
+            mainHandler.post {
+                if (activeSessionEnabled && activeStreamId == confirmedId && isStreaming) {
+                    configureTransform(textureView.width, textureView.height)
+                    currentPhase = UvcConnPhase.STREAMING
+                    currentDetailMsg = "$activeDeviceName • ${streamWidth}×${streamHeight} $activeFormatName"
+                    publishStatus()
+                    onMessage("$activeDeviceName • ${streamWidth}×${streamHeight} $activeFormatName")
+                }
+            }
+        }
 
         if (isRecording) {
             synchronized(recorderLock) {
@@ -1049,30 +1099,7 @@ class UvcCameraEngine(
     private fun applyAntiGlareShutterControl(fd: Int, vcIntf: Int, itId: Int) {
         if (itId <= 0 || vcIntf < 0) return
         val itIndex = (itId shl 8) or (vcIntf and 0xFF)
-        if (antiGlareFastMode && exposurePercent <= 92) {
-            // Jika user meredupkan cahaya untuk meredam silau timah, coba kunci shutter cepat (1 = Manual, 4 = Shutter Priority)
-            val minBuf = ByteArray(4)
-            val maxBuf = ByteArray(4)
-            val gotMin = UvcNative.nativeControlTransfer(fd, 0xA1, REQ_GET_MIN, CT_EXPOSURE_TIME_ABSOLUTE_CONTROL, itIndex, minBuf, 4, 100) == 4
-            val gotMax = UvcNative.nativeControlTransfer(fd, 0xA1, REQ_GET_MAX, CT_EXPOSURE_TIME_ABSOLUTE_CONTROL, itIndex, maxBuf, 4, 100) == 4
-            if (gotMin && gotMax) {
-                val minExp = getLe32(minBuf, 0).coerceAtLeast(1)
-                val maxExp = getLe32(maxBuf, 0).coerceAtMost(330) // Batasi maks 33ms agar wajib >= 30 FPS!
-                if (maxExp > minExp) {
-                    val manualMode = byteArrayOf(0x01)
-                    if (UvcNative.nativeControlTransfer(fd, 0x21, REQ_SET_CUR, CT_AE_MODE_CONTROL, itIndex, manualMode, 1, 100) < 0) {
-                        UvcNative.nativeControlTransfer(fd, 0x21, REQ_SET_CUR, CT_AE_MODE_CONTROL, itIndex, byteArrayOf(0x04), 1, 100)
-                    }
-                    val ratio = ((exposurePercent - 50) / 42f).coerceIn(0.05f, 1.0f)
-                    val targetExp = (minExp + ratio * (maxExp - minExp)).toInt().coerceIn(minExp, maxExp)
-                    val expBuf = ByteArray(4)
-                    putLe32(expBuf, 0, targetExp)
-                    UvcNative.nativeControlTransfer(fd, 0x21, REQ_SET_CUR, CT_EXPOSURE_TIME_ABSOLUTE_CONTROL, itIndex, expBuf, 4, 100)
-                    return
-                }
-            }
-        }
-        // Kembalikan ke Aperture Priority (0x08) atau Auto (0x02) dengan AE_PRIORITY = 0 (konstan 30 FPS)
+        // Gunakan Auto / Aperture Priority dengan AE_PRIORITY = 0 agar terang alami tanpa menjatuhkan FPS dan tidak pernah gelap hitam!
         if (UvcNative.nativeControlTransfer(fd, 0x21, REQ_SET_CUR, CT_AE_MODE_CONTROL, itIndex, byteArrayOf(0x08), 1, 100) < 0) {
             UvcNative.nativeControlTransfer(fd, 0x21, REQ_SET_CUR, CT_AE_MODE_CONTROL, itIndex, byteArrayOf(0x02), 1, 100)
         }
@@ -1230,17 +1257,18 @@ class UvcCameraEngine(
     }
 
     fun publishStatus() {
+        val readyLive = isStreaming && firstFramesConfirmed
         onStatusChanged(
             UvcStatus(
                 phase = currentPhase,
-                streaming = isStreaming,
-                width = if (isStreaming) streamWidth else 0,
-                height = if (isStreaming) streamHeight else 0,
-                formatLabel = if (isStreaming) activeFormatName else "",
+                streaming = readyLive,
+                width = if (readyLive) streamWidth else 0,
+                height = if (readyLive) streamHeight else 0,
+                formatLabel = if (readyLive) activeFormatName else "",
                 deviceName = activeDeviceName,
                 vidPid = activeVidPid,
-                fps = if (isStreaming) liveFps else 0f,
-                frameMs = if (isStreaming) liveFrameMs else 0f,
+                fps = if (readyLive) liveFps else 0f,
+                frameMs = if (readyLive) liveFrameMs else 0f,
                 selectedModeKey = preferredModeKey,
                 availableModes = cachedModeOptions,
                 detailMessage = currentDetailMsg
@@ -1439,33 +1467,39 @@ class UvcCameraEngine(
                                                 val off = pos + 26 + k * 4
                                                 if (off + 4 <= pos + len) {
                                                     val iv = getLe32(raw, off)
-                                                    if (iv in 160_000..2_500_000) {
+                                                    if (iv in 160_000..3_500_000) {
                                                         rawIvs.add(iv)
                                                     }
                                                 }
                                             }
-                                            // Untuk YUY2 resolusi besar (>=1280), saring interval yang melebihi kapasitas USB 2.0 Isochronous (24.5 MB/s)
                                             val sortedIvs = rawIvs.sorted()
+                                            // Utamakan interval yang muat aman di dalam pipa USB 2.0 OTG HP (<= 20.0 MB/s)
                                             for (iv in sortedIvs) {
-                                                if (currentFmtType != UvcNative.FMT_MJPEG && w * h >= 900_000) {
+                                                if (currentFmtType != UvcNative.FMT_MJPEG) {
                                                     val bytesPerSec = (w.toLong() * h.toLong() * 2L * 10_000_000L) / iv.toLong()
-                                                    if (bytesPerSec <= 24_800_000L) {
+                                                    if (bytesPerSec <= 20_000_000L) {
                                                         ivSet.add(iv)
                                                     }
                                                 } else {
                                                     ivSet.add(iv)
                                                 }
                                             }
-                                            // Tetap masukkan semua sebagai cadangan bila seluruhnya di atas batas estimasi
                                             for (iv in sortedIvs) ivSet.add(iv)
                                         } else if (pos + 34 <= pos + len) {
                                             val minIv = getLe32(raw, pos + 26)
                                             val maxIv = getLe32(raw, pos + 30)
-                                            if (minIv in 160_000..2_500_000) ivSet.add(minIv)
-                                            if (defIv in 160_000..2_500_000) ivSet.add(defIv)
-                                            if (maxIv in 160_000..2_500_000) ivSet.add(maxIv)
+                                            if (currentFmtType != UvcNative.FMT_MJPEG && w * h >= 800_000) {
+                                                // Hitung interval aman <= 19.2 MB/s untuk mode continuous HD YUY2
+                                                val safeIv = ((w.toLong() * h.toLong() * 2L * 10_000_000L) / 19_200_000L)
+                                                    .toInt()
+                                                    .coerceIn(minIv.coerceAtLeast(160_000), maxIv.coerceAtLeast(333_333))
+                                                ivSet.add(safeIv)
+                                            }
+                                            if (minIv in 160_000..3_500_000) ivSet.add(minIv)
+                                            if (defIv in 160_000..3_500_000) ivSet.add(defIv)
+                                            if (maxIv in 160_000..3_500_000) ivSet.add(maxIv)
                                         }
-                                        if (defIv in 160_000..2_500_000) ivSet.add(defIv)
+                                        if (defIv in 160_000..3_500_000) ivSet.add(defIv)
                                         if (ivSet.isEmpty()) ivSet.add(333_333)
 
                                         val ivList = ivSet.toList()
@@ -1485,7 +1519,7 @@ class UvcCameraEngine(
                                                     height = h,
                                                     intervals = ivList,
                                                     nominalFps = nomFps,
-                                                    score = scoreMode(currentFmtType, w, h, nomFps)
+                                                    score = scoreMode(currentFmtType, w, h, bestIv, nomFps)
                                                 )
                                             )
                                         }
@@ -1542,24 +1576,43 @@ class UvcCameraEngine(
     }
 
     /**
-     * Prioritaskan Resolusi Tertinggi Asli (1280x1024 1.3MP / 1280x720 HD) agar ketajaman modul
-     * Dynabook 0H9MN5 terbuka maksimal 100%, tidak lagi terjebak di 640x480!
+     * Prioritaskan resolusi HD tertinggi yang AMAN bagi bandwidth USB 2.0 OTG HP (<= 20.0 MB/s).
+     * Untuk chip murni YUY2 (tanpa MJPEG seperti Dynabook 0H9MN5):
+     * - 1280x720 @10fps (18.4 MB/s) adalah mode HD 16:9 paling tajam & aman di USB 2.0 OTG!
+     * - 1280x1024 @10fps (26.2 MB/s) melampaui batas fisik Isochronous USB 2.0 (24.5 MB/s) sehingga
+     *   hanya diprioritaskan jika memiliki interval <= 7.5fps (19.6 MB/s).
      */
-    private fun scoreMode(formatType: Int, w: Int, h: Int, fps: Int): Int {
-        var s = if (formatType == UvcNative.FMT_MJPEG) 3200 else 1200
-        s += when {
-            w == 1280 && (h == 1024 || h == 960) -> 1500
-            w == 1280 && h == 720 -> 1480
-            w == 1920 && h == 1080 -> 1440
-            w >= 1024 -> 1320
-            w == 960 && h == 720 -> 1150
-            w == 800 && h == 600 -> 1080
-            w == 640 && h == 480 -> 860
-            w == 640 && h == 360 -> 800
-            else -> (w * h) / 1500
+    private fun scoreMode(formatType: Int, w: Int, h: Int, bestIv: Int, fps: Int): Int {
+        if (formatType == UvcNative.FMT_MJPEG) {
+            var s = 3500
+            s += when {
+                w == 1280 && (h == 1024 || h == 960) -> 1500
+                w == 1280 && h == 720 -> 1480
+                w == 1920 && h == 1080 -> 1440
+                w >= 1024 -> 1320
+                w == 800 && h == 600 -> 1080
+                w == 640 && h == 480 -> 900
+                else -> (w * h) / 1500
+            }
+            return s + fps * 10
+        } else {
+            val bytesPerSec = (w.toLong() * h.toLong() * 2L * 10_000_000L) / bestIv.coerceAtLeast(100_000).toLong()
+            if (bytesPerSec > 20_500_000L) {
+                // Di atas 20.5 MB/s rawan terpotong di OTG HP -> taruh di urutan paling bawah untuk AUTO
+                return 600 + (fps * 4)
+            }
+            var s = 1400
+            s += when {
+                w == 1280 && h == 720 -> 1480
+                w == 1280 && (h == 1024 || h == 960) -> 1440
+                w == 960 && h == 720 -> 1380
+                w == 800 && h == 600 -> 1320
+                w == 640 && h == 480 -> 1240
+                w == 640 && h == 360 -> 1100
+                else -> (w * h) / 1500
+            }
+            return s + fps * 10
         }
-        s += fps * 10
-        return s
     }
 
     private fun u16(b: ByteArray, off: Int): Int =
