@@ -61,6 +61,7 @@ class MicroscopeCameraController(
     private var cameraId: String? = null
     private var sensorOrientation = 90
     private var aeRange: Range<Int> = Range(0, 0)
+    private var lockedFpsRange: Range<Int>? = null
     private var sensorActiveRect: Rect? = null
     private var minFocusDistance: Float = 0f
     private var maxAfRegions: Int = 0
@@ -235,6 +236,8 @@ class MicroscopeCameraController(
             maxAfRegions = chars.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF) ?: 0
             availableAfModes = chars.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES) ?: intArrayOf()
             isTorchAvailable = chars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+            val fpsRanges = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES) ?: emptyArray()
+            lockedFpsRange = chooseLowLatencyFpsRange(fpsRanges)
 
             val hwMaxZoom = chars.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 4.0f
             maxCameraZoom = hwMaxZoom.coerceIn(2.0f, 8.0f)
@@ -296,6 +299,15 @@ class MicroscopeCameraController(
             ?: Size(1280, 720)
     }
 
+    private fun chooseLowLatencyFpsRange(ranges: Array<Range<Int>>): Range<Int>? {
+        if (ranges.isEmpty()) return null
+        // Kunci 30 FPS konstan [30, 30] agar shutter tidak pernah melambat ke 10-15 FPS (bebas delay saat menyolder!)
+        ranges.firstOrNull { it.lower == 30 && it.upper == 30 }?.let { return it }
+        ranges.filter { it.upper == 30 }.maxByOrNull { it.lower }?.let { return it }
+        ranges.filter { it.upper in 25..60 && it.lower >= 24 }.maxByOrNull { it.lower * 100 + it.upper }?.let { return it }
+        return ranges.maxByOrNull { it.lower * 100 + it.upper }
+    }
+
     @Suppress("DEPRECATION")
     private fun startPreviewSession() {
         val camera = cameraDevice ?: return
@@ -307,30 +319,18 @@ class MicroscopeCameraController(
             val previewSurface = Surface(texture)
             previewSurfaceRef = previewSurface
 
+            // Jalur tunggal langsung ke GPU SurfaceTexture (tanpa ImageReader YUV CPU) agar 0ms antrean buffer!
             afImageReader?.close()
-            afImageReader = ImageReader.newInstance(320, 240, ImageFormat.YUV_420_888, 2).apply {
-                setOnImageAvailableListener({ reader ->
-                    val img = try { reader.acquireLatestImage() } catch (_: Exception) { null }
-                    if (img != null) {
-                        try {
-                            onAfFrame(img)
-                        } finally {
-                            img.close()
-                        }
-                    }
-                }, bgHandler)
-            }
-            val afSurface = afImageReader!!.surface
+            afImageReader = null
 
             val builder = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
                 addTarget(previewSurface)
-                addTarget(afSurface)
                 applyRequestSettings(this)
             }
             previewBuilder = builder
 
             camera.createCaptureSession(
-                listOf(previewSurface, afSurface),
+                listOf(previewSurface),
                 object : CameraCaptureSession.StateCallback() {
                     override fun onConfigured(session: CameraCaptureSession) {
                         if (cameraDevice == null) return
@@ -386,6 +386,25 @@ class MicroscopeCameraController(
                 )
             } catch (_: Exception) {}
         }
+
+        // Kunci FPS konstan & matikan EIS / Multi-Frame NR yang membuat kamera HP delay 150-250ms!
+        lockedFpsRange?.let { fpsRange ->
+            try {
+                builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fpsRange)
+            } catch (_: Exception) {}
+        }
+        try {
+            builder.set(
+                CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
+                CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_OFF
+            )
+        } catch (_: Exception) {}
+        try {
+            builder.set(CaptureRequest.EDGE_MODE, CameraMetadata.EDGE_MODE_FAST)
+        } catch (_: Exception) {}
+        try {
+            builder.set(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_FAST)
+        } catch (_: Exception) {}
 
         // Exposure
         builder.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON)

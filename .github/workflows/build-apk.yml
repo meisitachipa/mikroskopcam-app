@@ -43,14 +43,14 @@ jobs:
 
       - name: Prepare Artifacts
         run: |
-          cp android-app/app/build/outputs/apk/release/app-release.apk dist/MikroskopCam-v1.3.4.apk
-          ls -lh dist/MikroskopCam-v1.3.4.apk
+          cp android-app/app/build/outputs/apk/release/app-release.apk dist/MikroskopCam-v1.3.5.apk
+          ls -lh dist/MikroskopCam-v1.3.5.apk
 
       - name: Upload MikroskopCam APK & Arduino HEX
         uses: actions/upload-artifact@v4
         with:
           name: MikroskopCam-Bundle
           path: |
-            dist/MikroskopCam-v1.3.4.apk
+            dist/MikroskopCam-v1.3.5.apk
             dist/mikroskop_nano.hex
           retention-days: 30

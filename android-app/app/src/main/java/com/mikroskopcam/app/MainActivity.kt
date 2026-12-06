@@ -79,11 +79,11 @@ class MainActivity : AppCompatActivity() {
     private var isNanoSectionExpanded = false
     private var isTermEepromExpanded = false
 
-    // Parameter tersimpan
+    // Parameter tersimpan (Default jernih bebas black-crush & prioritas 30 FPS Anti-Delay)
     private var savedUvcModeKey = "AUTO"
-    private var savedSharpness = 65
-    private var savedContrast = 108
-    private var savedUsbExposure = 95
+    private var savedSharpness = 28
+    private var savedContrast = 100
+    private var savedUsbExposure = 106
     private var savedAntiGlare = true
     private var savedUsbFitMode = false
 
@@ -1647,14 +1647,15 @@ class MainActivity : AppCompatActivity() {
             appendSpan("$resPart │ ", "#F8FAFC")
 
             val fpsStr = if (fps > 0.1f) {
-                String.format(Locale.US, "%.1f FPS • %.0fms", fps, ms)
+                val warn = if (fps < 15f) " ⚠️DELAY" else ""
+                String.format(Locale.US, "%.1f FPS • %.0fms%s", fps, ms, warn)
             } else {
                 "-- FPS"
             }
             val fpsColor = when {
-                fps >= 20f -> "#4ADE80"
-                fps >= 9.5f -> "#67E8F9"
-                fps > 0.1f -> "#FDE047"
+                fps >= 22f -> "#4ADE80"
+                fps >= 15f -> "#67E8F9"
+                fps > 0.1f -> "#FBBF24"
                 else -> "#94A3B8"
             }
             appendSpan(fpsStr, fpsColor)
@@ -1701,11 +1702,11 @@ class MainActivity : AppCompatActivity() {
 
     private fun loadSavedPrefs() {
         val sp = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
-        savedUvcModeKey = sp.getString("uvc_mode_key_v2", "AUTO") ?: "AUTO"
-        savedSharpness = sp.getInt("uvc_sharpness", 65).coerceIn(0, 100)
-        savedContrast = sp.getInt("uvc_contrast", 108).coerceIn(50, 150)
-        savedUsbExposure = sp.getInt("uvc_exposure", 95).coerceIn(50, 150)
-        savedAntiGlare = sp.getBoolean("uvc_anti_glare", true)
+        savedUvcModeKey = sp.getString("uvc_mode_key_v3", "AUTO") ?: "AUTO"
+        savedSharpness = sp.getInt("uvc_sharpness_v3", 28).coerceIn(0, 100)
+        savedContrast = sp.getInt("uvc_contrast_v3", 100).coerceIn(50, 150)
+        savedUsbExposure = sp.getInt("uvc_exposure_v3", 106).coerceIn(50, 150)
+        savedAntiGlare = sp.getBoolean("uvc_anti_glare_v3", true)
         savedUsbFitMode = sp.getBoolean("uvc_fit_mode_v2", false)
 
         speedZoom = sp.getInt("speed_zoom", 45).coerceIn(1, 100)
@@ -1730,11 +1731,11 @@ class MainActivity : AppCompatActivity() {
 
     private fun savePrefs() {
         getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
-            .putString("uvc_mode_key_v2", savedUvcModeKey)
-            .putInt("uvc_sharpness", savedSharpness)
-            .putInt("uvc_contrast", savedContrast)
-            .putInt("uvc_exposure", savedUsbExposure)
-            .putBoolean("uvc_anti_glare", savedAntiGlare)
+            .putString("uvc_mode_key_v3", savedUvcModeKey)
+            .putInt("uvc_sharpness_v3", savedSharpness)
+            .putInt("uvc_contrast_v3", savedContrast)
+            .putInt("uvc_exposure_v3", savedUsbExposure)
+            .putBoolean("uvc_anti_glare_v3", savedAntiGlare)
             .putBoolean("uvc_fit_mode_v2", savedUsbFitMode)
             .putInt("speed_zoom", speedZoom)
             .putInt("speed_focus", speedFocus)

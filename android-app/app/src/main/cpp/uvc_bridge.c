@@ -905,10 +905,11 @@ Java_com_mikroskopcam_app_UvcNative_nativeSharpenBitmap(
                 int lap_g = (c_g << 2) - prev[idx + 1] - next_row[idx + 1] - curr[idx - 3] - curr[idx + 5];
                 int abs_lap = lap_g < 0 ? -lap_g : lap_g;
 
-                if (abs_lap > 18) {
+                /* Ambang coring >= 28 agar bintik noise sensor CMOS lawas tidak ikut ditebalkan */
+                if (abs_lap > 28) {
                     int boost = (lap_g * k) >> 8;
-                    if (boost > 52) boost = 52;
-                    if (boost < -52) boost = -52;
+                    if (boost > 38) boost = 38;
+                    if (boost < -38) boost = -38;
                     dst_row[idx]     = clamp_u8(c_r + boost);
                     dst_row[idx + 1] = clamp_u8(c_g + boost);
                     dst_row[idx + 2] = clamp_u8(c_b + boost);
