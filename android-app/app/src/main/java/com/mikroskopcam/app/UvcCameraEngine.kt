@@ -715,7 +715,7 @@ class UvcCameraEngine(
                                 UvcConnPhase.CONNECTING,
                                 "Membuka ${mode.width}×${mode.height} ${mode.formatName}..."
                             )
-                            // Hanya untuk mode di atas 640x480: bila 1.5 detik tidak ada frame lewat OTG, turun otomatis 1x ke resolusi stabil
+                            // Beri waktu 2.4 detik bagi sensor CMOS resolusi tinggi (1280x1024 / 1280x720) untuk mengunci PLL & mengirim frame pertama
                             mainHandler.postDelayed({
                                 if (activeSessionEnabled && activeStreamId == newStreamId && !firstFramesConfirmed) {
                                     failedModeKeys.add(mode.key)
@@ -728,7 +728,7 @@ class UvcCameraEngine(
                                         openUvcDevice(curDev, forceReopen = true)
                                     }
                                 }
-                            }, 1500L)
+                            }, 2400L)
                         }
                         return
                     }
@@ -1300,52 +1300,82 @@ class UvcCameraEngine(
         mode: UvcMode,
         targetInterval: Int
     ): Int? {
+        val exactUncompressedBytes = when (mode.formatType) {
+            UvcNative.FMT_MJPEG -> 0
+            UvcNative.FMT_NV12 -> (mode.width * mode.height * 3) / 2
+            else -> mode.width * mode.height * 2
+        }
+
         val sizesToTry = when {
             bcdUvc >= 0x0150 -> intArrayOf(48, 34, 26)
             bcdUvc >= 0x0110 -> intArrayOf(34, 26)
             else -> intArrayOf(26, 34)
         }
         for (ctrlLen in sizesToTry) {
+            // Tahap 1 (Standar UVC 1.1 & Linux uvcvideo): Kirim ctrl BERSIH dengan dwMaxVideoFrameSize = 0
+            // agar chip SuYin/Realtek tidak tertahan di ukuran default 640x480 (614.400 byte)!
             val ctrl = ByteArray(ctrlLen)
-            val defRc = UvcNative.nativeControlTransfer(fd, 0xA1, REQ_GET_DEF, VS_PROBE_CONTROL, vsIntf, ctrl, ctrlLen, 450)
-            if (defRc < 0) {
-                UvcNative.nativeControlTransfer(fd, 0xA1, REQ_GET_CUR, VS_PROBE_CONTROL, vsIntf, ctrl, ctrlLen, 450)
-            }
-
-            // bmHint = 0x0001 (dwFrameInterval)
-            ctrl[0] = 0x01
+            ctrl[0] = 0x01 // bmHint = dwFrameInterval
             ctrl[1] = 0x00
             ctrl[2] = (mode.formatIndex and 0xFF).toByte()
             ctrl[3] = (mode.frameIndex and 0xFF).toByte()
             putLe32(ctrl, 4, targetInterval)
 
-            val setProbe = UvcNative.nativeControlTransfer(fd, 0x21, REQ_SET_CUR, VS_PROBE_CONTROL, vsIntf, ctrl, ctrlLen, 500)
-            if (setProbe < 0) continue
+            var setProbe = UvcNative.nativeControlTransfer(fd, 0x21, REQ_SET_CUR, VS_PROBE_CONTROL, vsIntf, ctrl, ctrlLen, 500)
+            if (setProbe < 0) {
+                // Fallback jika kamera meminta template GET_CUR dulu: WAJIB nolkan offset 18..25 (dwMaxVideoFrameSize & Payload)!
+                UvcNative.nativeControlTransfer(fd, 0xA1, REQ_GET_CUR, VS_PROBE_CONTROL, vsIntf, ctrl, ctrlLen, 450)
+                ctrl[0] = 0x01
+                ctrl[1] = 0x00
+                ctrl[2] = (mode.formatIndex and 0xFF).toByte()
+                ctrl[3] = (mode.frameIndex and 0xFF).toByte()
+                putLe32(ctrl, 4, targetInterval)
+                putLe32(ctrl, 18, 0)
+                putLe32(ctrl, 22, 0)
+                setProbe = UvcNative.nativeControlTransfer(fd, 0x21, REQ_SET_CUR, VS_PROBE_CONTROL, vsIntf, ctrl, ctrlLen, 500)
+                if (setProbe < 0) continue
+            }
 
             val reply = ByteArray(ctrlLen)
             val getProbe = UvcNative.nativeControlTransfer(fd, 0xA1, REQ_GET_CUR, VS_PROBE_CONTROL, vsIntf, reply, ctrlLen, 500)
             if (getProbe >= 26) {
-                // Hormati parameter hasil negosiasi asli chip SuYin/Realtek agar mode 1280x1024 / 1280x720 tidak STALL!
+                // Tahap 2 (uvc_fixup_video_ctrl): Pastikan bFormatIndex, bFrameIndex, & dwMaxVideoFrameSize sesuai resolusi target!
                 reply[2] = (mode.formatIndex and 0xFF).toByte()
                 reply[3] = (mode.frameIndex and 0xFF).toByte()
                 if (getLe32(reply, 4) <= 0) {
                     putLe32(reply, 4, targetInterval)
                 }
-                val commitRc = UvcNative.nativeControlTransfer(fd, 0x21, REQ_SET_CUR, VS_COMMIT_CONTROL, vsIntf, reply, ctrlLen, 500)
+                if (exactUncompressedBytes > 0 && getLe32(reply, 18) != exactUncompressedBytes) {
+                    putLe32(reply, 18, exactUncompressedBytes)
+                }
+
+                // Probe kedua agar chip menghitung ulang dwMaxPayloadTransferSize untuk ukuran frame HD yang baru
+                val reply2 = ByteArray(ctrlLen)
+                System.arraycopy(reply, 0, reply2, 0, ctrlLen)
+                if (UvcNative.nativeControlTransfer(fd, 0x21, REQ_SET_CUR, VS_PROBE_CONTROL, vsIntf, reply, ctrlLen, 500) >= 0) {
+                    if (UvcNative.nativeControlTransfer(fd, 0xA1, REQ_GET_CUR, VS_PROBE_CONTROL, vsIntf, reply2, ctrlLen, 500) >= 26) {
+                        val acceptedFmt = reply2[2].toInt() and 0xFF
+                        val acceptedFrm = reply2[3].toInt() and 0xFF
+                        if (acceptedFmt != mode.formatIndex || acceptedFrm != mode.frameIndex) {
+                            // Kamera menolak indeks resolusi ini -> lewati
+                            continue
+                        }
+                        if (exactUncompressedBytes > 0 && getLe32(reply2, 18) != exactUncompressedBytes) {
+                            putLe32(reply2, 18, exactUncompressedBytes)
+                        }
+                    } else {
+                        System.arraycopy(reply, 0, reply2, 0, ctrlLen)
+                    }
+                }
+
+                val commitRc = UvcNative.nativeControlTransfer(fd, 0x21, REQ_SET_CUR, VS_COMMIT_CONTROL, vsIntf, reply2, ctrlLen, 500)
                 if (commitRc >= 0) {
-                    return getLe32(reply, 22).coerceAtLeast(0)
+                    return getLe32(reply2, 22).coerceAtLeast(0)
                 }
             }
 
-            // Fallback untuk chip UVC 1.0 sederhana yang tidak membalas GET_CUR penuh
-            if (getLe32(ctrl, 18) <= 0) {
-                val estFrame = if (mode.formatType == UvcNative.FMT_MJPEG) {
-                    mode.width * mode.height
-                } else {
-                    mode.width * mode.height * 2
-                }
-                putLe32(ctrl, 18, estFrame)
-            }
+            // Fallback akhir untuk chip UVC 1.0 sederhana
+            putLe32(ctrl, 18, if (exactUncompressedBytes > 0) exactUncompressedBytes else mode.width * mode.height)
             val fallbackCommit = UvcNative.nativeControlTransfer(fd, 0x21, REQ_SET_CUR, VS_COMMIT_CONTROL, vsIntf, ctrl, ctrlLen, 500)
             if (fallbackCommit >= 0) {
                 return getLe32(ctrl, 22).coerceAtLeast(0)
@@ -1488,11 +1518,11 @@ class UvcCameraEngine(
                                                 }
                                             }
                                             val sortedIvs = rawIvs.sorted()
-                                            // Utamakan interval yang muat aman di dalam pipa USB 2.0 OTG HP (<= 20.0 MB/s)
+                                            // Utamakan interval <= 24.5 MB/s (batas fisik pipa USB 2.0 High-Speed Isochronous)
                                             for (iv in sortedIvs) {
                                                 if (currentFmtType != UvcNative.FMT_MJPEG) {
                                                     val bytesPerSec = (w.toLong() * h.toLong() * 2L * 10_000_000L) / iv.toLong()
-                                                    if (bytesPerSec <= 20_000_000L) {
+                                                    if (bytesPerSec <= 24_500_000L) {
                                                         ivSet.add(iv)
                                                     }
                                                 } else {
@@ -1612,17 +1642,16 @@ class UvcCameraEngine(
             return s + fps * 10
         } else {
             val bytesPerSec = (w.toLong() * h.toLong() * 2L * 10_000_000L) / bestIv.coerceAtLeast(100_000).toLong()
-            if (bytesPerSec > 20_500_000L) {
-                // Di atas 20.5 MB/s rawan terpotong di OTG HP -> taruh di urutan paling bawah untuk AUTO
-                return 600 + (fps * 4)
+            if (bytesPerSec > 24_600_000L) {
+                return 700 + (fps * 4)
             }
             var s = 1400
             s += when {
-                w == 1280 && h == 720 -> 1480
-                w == 1280 && (h == 1024 || h == 960) -> 1440
+                w == 1280 && h == 720 -> 1500
+                w == 1280 && (h == 1024 || h == 960) -> 1480
                 w == 960 && h == 720 -> 1380
                 w == 800 && h == 600 -> 1320
-                w == 640 && h == 480 -> 1240
+                w == 640 && h == 480 -> 1200
                 w == 640 && h == 360 -> 1100
                 else -> (w * h) / 1500
             }

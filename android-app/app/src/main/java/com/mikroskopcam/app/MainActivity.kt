@@ -1640,14 +1640,14 @@ class MainActivity : AppCompatActivity() {
             val ms = uvcEngine.liveFrameMs
             appendSpan("● ", if (uvcStatus.streaming) "#4ADE80" else "#FBBF24")
             val resPart = if (uvcStatus.streaming) {
-                "USB ${uvcStatus.width}×${uvcStatus.height} ${uvcStatus.formatLabel}"
+                "${uvcStatus.width}×${uvcStatus.height} ${uvcStatus.formatLabel}"
             } else {
                 "USB SCAN"
             }
             appendSpan("$resPart │ ", "#F8FAFC")
 
             val fpsStr = if (fps > 0.1f) {
-                String.format(Locale.US, "%.1f FPS (%.0fms)", fps, ms)
+                String.format(Locale.US, "%.1f FPS • %.0fms", fps, ms)
             } else {
                 "-- FPS"
             }
