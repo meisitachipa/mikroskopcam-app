@@ -12,13 +12,20 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.text.SpannableStringBuilder
+import android.text.Spanned
+import android.text.style.ForegroundColorSpan
+import android.view.Gravity
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
 import android.view.View
+import android.view.ViewGroup
 import android.view.WindowManager
+import android.widget.LinearLayout
 import android.widget.SeekBar
+import android.widget.TextView
 import android.widget.Toast
-import androidx.appcompat.app.AlertDialog
+import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
@@ -26,15 +33,25 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import com.mikroskopcam.app.databinding.ActivityMainBinding
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
 class MainActivity : AppCompatActivity() {
 
+    private enum class WorkspaceMode {
+        HOME_HUB,
+        USB_MICROSCOPE,
+        PHONE_CAMERA,
+        ARDUINO_TERMINAL
+    }
+
     companion object {
         private const val REQ_PERMISSIONS = 101
         private const val PREFS_NAME = "mikroskop_prefs"
+        private val SPINNER_FRAMES = arrayOf("◐", "◓", "◑", "◒")
     }
 
     private lateinit var binding: ActivityMainBinding
@@ -46,23 +63,46 @@ class MainActivity : AppCompatActivity() {
     private lateinit var scaleDetector: ScaleGestureDetector
 
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.US)
+
+    private var workspace: WorkspaceMode = WorkspaceMode.HOME_HUB
+    private var pendingPhoneCameraAfterPerm = false
 
     private var latestTelemetry = ArduinoTelemetry()
     private var uvcStatus = UvcStatus()
+
     private var isLocked = false
     private var isHudVisible = true
     private var isGridVisible = false
     private var isInverted = false
     private var isFrozenState = false
+    private var isNanoSectionExpanded = false
+    private var isTermEepromExpanded = false
+
+    // Parameter tersimpan
+    private var savedUvcModeKey = "AUTO"
+    private var savedSharpness = 65
+    private var savedContrast = 108
+    private var savedUsbExposure = 95
+    private var savedAntiGlare = true
+    private var savedUsbFitMode = true
+
     private var speedZoom = 45
     private var speedFocus = 28
     private var currentDriveMode = 1
     private var recSeconds = 0
+
     private var isRightSidebarOpen = false
-    private var isLeftZoomOpen = false
-    private var usbZoomBarSteps = 0
-    private var digitalZoomFrac = 0f
-    private var lastUsbBarCmdMs = 0L
+    private var isLeftSidebarOpen = false
+    private var usbZoomFrac = 0f
+    private var hpZoomFrac = 0f
+    private var renderedModeKeysSignature = ""
+
+    // Terminal state
+    private val terminalLogBuilder = SpannableStringBuilder()
+    private var terminalBooted = false
+    private var scanSpinnerIdx = 0
+    private var lastAnnouncedRawNanoVidPid = ""
 
     // Gesture tracking
     private var touchDownX = 0f
@@ -70,21 +110,28 @@ class MainActivity : AppCompatActivity() {
     private var lastDragX = 0f
     private var dragMoved = false
     private var wasPinching = false
-    private var lastZoomCmdMs = 0L
     private var lastFocusCmdMs = 0L
 
-    private val toastHideRunnable = Runnable {
-        binding.gestureToast.visibility = View.GONE
+    private val noticeHideRunnable = Runnable {
+        binding.statusNoticeText.animate().alpha(0f).setDuration(180).withEndAction {
+            binding.statusNoticeText.visibility = View.GONE
+            binding.statusNoticeText.alpha = 1f
+        }.start()
     }
 
     private val focusHideRunnable = Runnable {
         binding.focusReticleContainer.visibility = View.GONE
     }
 
-    private val hudRefreshRunnable = object : Runnable {
+    private val liveTickerRunnable = object : Runnable {
         override fun run() {
-            updateHudBar()
-            mainHandler.postDelayed(this, 1000L)
+            when (workspace) {
+                WorkspaceMode.HOME_HUB -> refreshHomeHubStatus()
+                WorkspaceMode.USB_MICROSCOPE, WorkspaceMode.PHONE_CAMERA -> updateHudBar()
+                WorkspaceMode.ARDUINO_TERMINAL -> refreshArduinoTerminalHeader()
+            }
+            val delay = if (workspace == WorkspaceMode.HOME_HUB) 900L else 500L
+            mainHandler.postDelayed(this, delay)
         }
     }
 
@@ -130,25 +177,30 @@ class MainActivity : AppCompatActivity() {
                 usbController.sendDriveMode(currentDriveMode)
                 usbController.sendInvertZoom(isInverted)
                 usbController.sendInvertFocus(isInverted)
-            }
-        ) { telemetry ->
-            latestTelemetry = telemetry
-            binding.usbStatusDot.setBackgroundResource(
-                if (telemetry.connected) R.drawable.bg_dot_online else R.drawable.bg_dot_offline
-            )
-            if (::cameraController.isInitialized) {
-                cameraController.setUsbHandycamMode(telemetry.connected)
-            }
-            // Jika Nano baru saja mendapat izin di USB Hub, cek juga apakah Kamera UVC menunggu izin
-            if (telemetry.connected && ::uvcEngine.isInitialized && !uvcEngine.isStreaming && hasCameraPermission()) {
-                mainHandler.postDelayed({
-                    if (!uvcEngine.isStreaming && !uvcEngine.preferInternalCamera) {
-                        uvcEngine.scanAndConnect(showFeedbackIfMissing = false)
+            },
+            onEventLog = { line ->
+                if (workspace == WorkspaceMode.ARDUINO_TERMINAL) {
+                    val kind = when {
+                        line.startsWith("+") -> TermLogKind.OK
+                        line.startsWith("!") -> TermLogKind.ERROR
+                        line.startsWith("-") -> TermLogKind.WARN
+                        else -> TermLogKind.INFO
                     }
-                }, 450L)
+                    appendTerminalLog(kind, line)
+                }
+            },
+            onTelemetry = { telemetry ->
+                latestTelemetry = telemetry
+                binding.usbNanoDotLeft.setBackgroundResource(
+                    if (telemetry.connected) R.drawable.bg_dot_online else R.drawable.bg_dot_offline
+                )
+                if (workspace == WorkspaceMode.ARDUINO_TERMINAL) {
+                    refreshArduinoTerminalHeader()
+                } else if (workspace == WorkspaceMode.USB_MICROSCOPE) {
+                    updateHudBar()
+                }
             }
-            updateHudBar()
-        }
+        )
 
         autofocus = ContrastAutofocus(
             sendFocusSteps = { steps -> usbController.sendFocus(steps) },
@@ -158,7 +210,7 @@ class MainActivity : AppCompatActivity() {
                     binding.focusReticleLabel.text = "OK"
                     binding.focusReticleLabel.setTextColor(Color.parseColor("#86EFAC"))
                     mainHandler.removeCallbacks(focusHideRunnable)
-                    mainHandler.postDelayed(focusHideRunnable, 1000L)
+                    mainHandler.postDelayed(focusHideRunnable, 950L)
                 } else {
                     binding.focusReticleContainer.visibility = View.GONE
                 }
@@ -169,30 +221,51 @@ class MainActivity : AppCompatActivity() {
             context = this,
             textureView = binding.cameraPreview,
             onAfFrame = { img -> autofocus.onFrame(img) },
-            onError = { msg -> showCenterToast(msg) }
+            onError = { msg -> showTopNotice(msg) }
         )
 
         uvcEngine = UvcCameraEngine(
             context = this,
             textureView = binding.uvcPreview,
             onAfBitmap = { bmp -> autofocus.onBitmapFrame(bmp) },
-            onStatusChanged = { st -> onUvcStateUpdated(st) },
-            onMessage = { msg -> showCenterToast(msg) }
+            onStatusChanged = { st -> onUvcStatusUpdated(st) },
+            onMessage = { msg -> showTopNotice(msg) }
+        )
+        uvcEngine.setInitialPreferences(
+            modeKey = savedUvcModeKey,
+            sharpness = savedSharpness,
+            contrast = savedContrast,
+            exposure = savedUsbExposure,
+            antiGlare = savedAntiGlare,
+            fitMode = savedUsbFitMode
         )
 
+        setupHomeHub()
         setupGestures()
-        setupLeftZoomPanel()
-        setupSidebarControls()
-        ensurePermissionsAndStart()
+        setupLeftUsbSidebar()
+        setupRightSidebar()
+        setupArduinoTerminal()
+        setupBackNavigation()
+
+        syncFitFillTileUi()
+        refreshHomeHubStatus()
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
         if (intent.action == UsbManager.ACTION_USB_DEVICE_ATTACHED) {
-            usbController.scanAndConnect()
-            if (hasCameraPermission()) {
-                uvcEngine.scanAndConnect(showFeedbackIfMissing = false)
+            when (workspace) {
+                WorkspaceMode.HOME_HUB -> refreshHomeHubStatus()
+                WorkspaceMode.USB_MICROSCOPE -> {
+                    uvcEngine.onUsbAttachIntentReceived()
+                    usbController.scanAndConnect(askPermission = false)
+                }
+                WorkspaceMode.ARDUINO_TERMINAL -> {
+                    usbController.scanAndConnect(askPermission = true)
+                    refreshArduinoTerminalHeader()
+                }
+                WorkspaceMode.PHONE_CAMERA -> Unit
             }
         }
     }
@@ -200,70 +273,44 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         applyImmersiveFullscreen()
-        usbController.start()
-        mainHandler.removeCallbacks(hudRefreshRunnable)
-        mainHandler.post(hudRefreshRunnable)
-        if (hasCameraPermission()) {
-            startActiveVideoSource()
+        mainHandler.removeCallbacks(liveTickerRunnable)
+        mainHandler.post(liveTickerRunnable)
+
+        when (workspace) {
+            WorkspaceMode.HOME_HUB -> refreshHomeHubStatus()
+            WorkspaceMode.USB_MICROSCOPE -> {
+                usbController.start(allowAutoPermission = false)
+                uvcEngine.start()
+            }
+            WorkspaceMode.PHONE_CAMERA -> {
+                if (hasCameraPermission()) {
+                    cameraController.start()
+                    cameraController.setFrozen(isFrozenState)
+                }
+            }
+            WorkspaceMode.ARDUINO_TERMINAL -> {
+                usbController.start(allowAutoPermission = true)
+                refreshArduinoTerminalHeader()
+            }
         }
     }
 
     override fun onPause() {
-        mainHandler.removeCallbacks(hudRefreshRunnable)
+        mainHandler.removeCallbacks(liveTickerRunnable)
         mainHandler.removeCallbacks(recTimerRunnable)
         autofocus.cancel()
         if (isAnyRecording()) {
             stopVideoRecording()
         }
-        uvcEngine.stop()
-        cameraController.stop()
-        usbController.stop()
-        super.onPause()
-    }
-
-    private fun startActiveVideoSource() {
-        uvcEngine.start()
-        if (!uvcEngine.isStreaming) {
-            binding.uvcPreview.visibility = View.GONE
-            binding.cameraPreview.visibility = View.VISIBLE
-            cameraController.start()
-            updateCameraSourceButtons(uvcActive = false)
-        }
-    }
-
-    private fun onUvcStateUpdated(status: UvcStatus) {
-        if (isAnyRecording()) {
-            stopVideoRecording()
-        }
-        uvcStatus = status
-        if (status.streaming) {
+        if (workspace == WorkspaceMode.USB_MICROSCOPE) {
+            uvcEngine.stop()
+            usbController.stop()
+        } else if (workspace == WorkspaceMode.PHONE_CAMERA) {
             cameraController.stop()
-            binding.cameraPreview.visibility = View.GONE
-            binding.uvcPreview.visibility = View.VISIBLE
-            uvcEngine.isFrozen = isFrozenState
-            uvcEngine.setZoomFraction(digitalZoomFrac)
-            updateCameraSourceButtons(uvcActive = true)
-            // Jika Kamera UVC baru saja aktif di USB Hub, antrikan cek izin Arduino Nano setelah 450 ms
-            if (!usbController.isConnected()) {
-                mainHandler.postDelayed({ usbController.scanAndConnect() }, 450L)
-            }
-        } else {
-            binding.uvcPreview.visibility = View.GONE
-            binding.cameraPreview.visibility = View.VISIBLE
-            if (hasCameraPermission()) {
-                cameraController.start()
-                cameraController.setFrozen(isFrozenState)
-            }
-            updateCameraSourceButtons(uvcActive = false)
+        } else if (workspace == WorkspaceMode.ARDUINO_TERMINAL && !ArduinoNanoFlasher.isFlashing) {
+            usbController.stop()
         }
-        updateHudBar()
-    }
-
-    private fun updateCameraSourceButtons(uvcActive: Boolean) {
-        binding.btnSrcUvc.setBackgroundResource(if (uvcActive) R.drawable.bg_seg_active else 0)
-        binding.btnSrcUvc.setTextColor(Color.parseColor(if (uvcActive) "#E0F2FE" else "#94A3B8"))
-        binding.btnSrcHp.setBackgroundResource(if (!uvcActive) R.drawable.bg_seg_active else 0)
-        binding.btnSrcHp.setTextColor(Color.parseColor(if (!uvcActive) "#E0F2FE" else "#94A3B8"))
+        super.onPause()
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -274,9 +321,9 @@ class MainActivity : AppCompatActivity() {
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         applyImmersiveFullscreen()
-        if (uvcStatus.streaming) {
+        if (workspace == WorkspaceMode.USB_MICROSCOPE) {
             uvcEngine.configureTransform(binding.uvcPreview.width, binding.uvcPreview.height)
-        } else {
+        } else if (workspace == WorkspaceMode.PHONE_CAMERA) {
             cameraController.onDisplayConfigurationChanged()
         }
     }
@@ -287,6 +334,356 @@ class MainActivity : AppCompatActivity() {
             WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
         controller.hide(WindowInsetsCompat.Type.systemBars())
     }
+
+    private fun setupBackNavigation() {
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                when {
+                    isLeftSidebarOpen -> setLeftSidebarOpen(false)
+                    isRightSidebarOpen -> setRightSidebarOpen(false)
+                    workspace != WorkspaceMode.HOME_HUB -> {
+                        if (ArduinoNanoFlasher.isFlashing) {
+                            showTopNotice("Tunggu proses flash selesai terlebih dahulu")
+                            return
+                        }
+                        enterWorkspace(WorkspaceMode.HOME_HUB)
+                    }
+                    else -> {
+                        isEnabled = false
+                        onBackPressedDispatcher.onBackPressed()
+                    }
+                }
+            }
+        })
+    }
+
+    // ==================== NAVIGASI 3 RUANG MODE TERPISAH ====================
+
+    private fun setupHomeHub() {
+        binding.cardModeUsb.setOnClickListener {
+            enterWorkspace(WorkspaceMode.USB_MICROSCOPE)
+        }
+        binding.cardModeHp.setOnClickListener {
+            if (hasCameraPermission()) {
+                enterWorkspace(WorkspaceMode.PHONE_CAMERA)
+            } else {
+                pendingPhoneCameraAfterPerm = true
+                requestCameraPermissions()
+            }
+        }
+        binding.cardModeArduino.setOnClickListener {
+            enterWorkspace(WorkspaceMode.ARDUINO_TERMINAL)
+        }
+        binding.btnUsbBackHub.setOnClickListener {
+            enterWorkspace(WorkspaceMode.HOME_HUB)
+        }
+        binding.btnRightBackHub.setOnClickListener {
+            setRightSidebarOpen(false)
+            enterWorkspace(WorkspaceMode.HOME_HUB)
+        }
+        binding.btnTermBackHub.setOnClickListener {
+            if (ArduinoNanoFlasher.isFlashing) {
+                Toast.makeText(this, "Tunggu penulisan firmware selesai", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            enterWorkspace(WorkspaceMode.HOME_HUB)
+        }
+    }
+
+    private fun enterWorkspace(target: WorkspaceMode) {
+        if (workspace == target) return
+
+        // Hentikan mode sebelumnya dengan bersih tanpa sisa proses latar
+        autofocus.cancel()
+        if (isAnyRecording()) {
+            stopVideoRecording()
+        }
+        if (isLeftSidebarOpen) setLeftSidebarOpen(false)
+        if (isRightSidebarOpen) setRightSidebarOpen(false)
+
+        when (workspace) {
+            WorkspaceMode.USB_MICROSCOPE -> {
+                uvcEngine.stop()
+                usbController.stop()
+            }
+            WorkspaceMode.PHONE_CAMERA -> {
+                cameraController.stop()
+            }
+            WorkspaceMode.ARDUINO_TERMINAL -> {
+                if (!ArduinoNanoFlasher.isFlashing) {
+                    usbController.stop()
+                }
+            }
+            WorkspaceMode.HOME_HUB -> Unit
+        }
+
+        isFrozenState = false
+        binding.btnFreeze.setBackgroundResource(R.drawable.bg_tile)
+        binding.badgeFreeze.visibility = View.GONE
+        binding.focusReticleContainer.visibility = View.GONE
+
+        workspace = target
+
+        when (target) {
+            WorkspaceMode.HOME_HUB -> {
+                binding.cameraPreview.visibility = View.GONE
+                binding.uvcPreview.visibility = View.GONE
+                binding.touchOverlay.visibility = View.GONE
+                binding.crosshairView.visibility = View.GONE
+                binding.hudBarContainer.visibility = View.GONE
+                binding.bottomBadgesRow.visibility = View.GONE
+                binding.usbScannerOverlay.visibility = View.GONE
+                binding.leftUsbTab.visibility = View.GONE
+                binding.sideTab.visibility = View.GONE
+                binding.arduinoTerminalOverlay.visibility = View.GONE
+
+                fadeInView(binding.homeHubOverlay)
+                refreshHomeHubStatus()
+            }
+
+            WorkspaceMode.USB_MICROSCOPE -> {
+                binding.homeHubOverlay.visibility = View.GONE
+                binding.arduinoTerminalOverlay.visibility = View.GONE
+                binding.cameraPreview.visibility = View.GONE
+                binding.hpExclusiveGroup.visibility = View.GONE
+                binding.txtRightSidebarTitle.text = "ALAT MIKROSKOP USB"
+
+                binding.uvcPreview.visibility = View.VISIBLE
+                binding.touchOverlay.visibility = View.VISIBLE
+                binding.bottomBadgesRow.visibility = View.VISIBLE
+                binding.crosshairView.visibility = if (isGridVisible) View.VISIBLE else View.GONE
+
+                syncZoomReadoutUi()
+                syncFitFillTileUi()
+                syncMirrorTileUi()
+
+                // Tampilkan pemindai radar elegan terlebih dahulu sampai stream UVC masuk
+                binding.usbScannerOverlay.alpha = 1f
+                binding.usbScannerOverlay.visibility = View.VISIBLE
+                binding.leftUsbTab.visibility = View.GONE
+                binding.sideTab.visibility = View.GONE
+                binding.hudBarContainer.visibility = View.GONE
+
+                usbController.start(allowAutoPermission = false)
+                uvcEngine.start()
+            }
+
+            WorkspaceMode.PHONE_CAMERA -> {
+                binding.homeHubOverlay.visibility = View.GONE
+                binding.arduinoTerminalOverlay.visibility = View.GONE
+                binding.uvcPreview.visibility = View.GONE
+                binding.usbScannerOverlay.visibility = View.GONE
+                binding.leftUsbTab.visibility = View.GONE
+                binding.leftUsbSidebar.visibility = View.GONE
+
+                binding.hpExclusiveGroup.visibility = View.VISIBLE
+                binding.txtRightSidebarTitle.text = "ALAT KAMERA HP"
+
+                binding.cameraPreview.alpha = 0f
+                binding.cameraPreview.visibility = View.VISIBLE
+                binding.cameraPreview.animate().alpha(1f).setDuration(220).start()
+
+                binding.touchOverlay.visibility = View.VISIBLE
+                binding.bottomBadgesRow.visibility = View.VISIBLE
+                binding.sideTab.visibility = View.VISIBLE
+                binding.hudBarContainer.visibility = if (isHudVisible) View.VISIBLE else View.GONE
+                binding.crosshairView.visibility = if (isGridVisible) View.VISIBLE else View.GONE
+
+                syncZoomReadoutUi()
+                syncFitFillTileUi()
+                syncMirrorTileUi()
+                syncHpFocusAndTorchUi()
+
+                cameraController.start()
+                updateHudBar()
+            }
+
+            WorkspaceMode.ARDUINO_TERMINAL -> {
+                binding.homeHubOverlay.visibility = View.GONE
+                binding.cameraPreview.visibility = View.GONE
+                binding.uvcPreview.visibility = View.GONE
+                binding.touchOverlay.visibility = View.GONE
+                binding.crosshairView.visibility = View.GONE
+                binding.hudBarContainer.visibility = View.GONE
+                binding.bottomBadgesRow.visibility = View.GONE
+                binding.usbScannerOverlay.visibility = View.GONE
+                binding.leftUsbTab.visibility = View.GONE
+                binding.sideTab.visibility = View.GONE
+
+                fadeInView(binding.arduinoTerminalOverlay)
+                if (!terminalBooted) {
+                    terminalBooted = true
+                    printTerminalBootBanner()
+                } else {
+                    appendTerminalLog(TermLogKind.CMD, "$ usb-scan --resume")
+                }
+                usbController.start(allowAutoPermission = true)
+                refreshArduinoTerminalHeader()
+            }
+        }
+    }
+
+    private fun fadeInView(v: View) {
+        v.alpha = 0f
+        v.visibility = View.VISIBLE
+        v.animate().alpha(1f).setDuration(200).start()
+    }
+
+    private fun refreshHomeHubStatus() {
+        val batt = batteryMonitor.read()
+        val hpV = String.format(Locale.US, "%.2fV", batt.voltageV)
+        val hpTemp = String.format(Locale.US, "%.0f°C", batt.tempC)
+        binding.txtHubBattery.text = "$hpV • ${batt.percent}% • $hpTemp"
+
+        val hasUvc = uvcEngine.hasAttachedUvcHardware()
+        if (hasUvc) {
+            binding.txtHubUsbBadge.text = "● TERHUBUNG"
+            binding.txtHubUsbBadge.setTextColor(Color.parseColor("#4ADE80"))
+        } else {
+            binding.txtHubUsbBadge.text = "○ SIAGA OTG"
+            binding.txtHubUsbBadge.setTextColor(Color.parseColor("#7DD3FC"))
+        }
+
+        val nanoDev = usbController.findAttachedArduinoDevice()
+        if (nanoDev != null) {
+            val chip = ArduinoUsbController.detectChipName(nanoDev)
+            binding.txtHubNanoBadge.text = "● $chip AKTIF"
+            binding.txtHubNanoBadge.setTextColor(Color.parseColor("#4ADE80"))
+        } else {
+            binding.txtHubNanoBadge.text = "○ PORT SIAGA"
+            binding.txtHubNanoBadge.setTextColor(Color.parseColor("#94A3B8"))
+        }
+    }
+
+    // ==================== PENANGANAN STATUS & SCANNING KAMERA USB ====================
+
+    private fun onUvcStatusUpdated(status: UvcStatus) {
+        uvcStatus = status
+        if (workspace != WorkspaceMode.USB_MICROSCOPE) return
+
+        binding.usbCamDot.setBackgroundResource(
+            if (status.streaming) R.drawable.bg_dot_online else R.drawable.bg_dot_offline
+        )
+        binding.txtUsbDeviceTitle.text = if (status.deviceName.isNotEmpty()) {
+            status.deviceName.uppercase(Locale.US)
+        } else {
+            "HARDWARE USB"
+        }
+
+        if (status.streaming) {
+            uvcEngine.isFrozen = isFrozenState
+            uvcEngine.setZoomFraction(usbZoomFrac)
+            binding.txtActiveUvcSpec.text =
+                "Aktif: ${status.width}×${status.height} • ${status.formatLabel} (${status.vidPid})"
+            rebuildUvcModeSelector(status.availableModes, status.selectedModeKey)
+
+            if (binding.usbScannerOverlay.visibility == View.VISIBLE) {
+                binding.uvcPreview.alpha = 0f
+                binding.uvcPreview.animate().alpha(1f).setDuration(220).start()
+                binding.usbScannerOverlay.animate().alpha(0f).setDuration(200).withEndAction {
+                    if (uvcStatus.streaming && workspace == WorkspaceMode.USB_MICROSCOPE) {
+                        binding.usbScannerOverlay.visibility = View.GONE
+                        binding.usbScannerOverlay.alpha = 1f
+                    }
+                }.start()
+            }
+
+            if (!isLeftSidebarOpen) binding.leftUsbTab.visibility = View.VISIBLE
+            if (!isRightSidebarOpen) binding.sideTab.visibility = View.VISIBLE
+            binding.hudBarContainer.visibility = if (isHudVisible) View.VISIBLE else View.GONE
+            updateHudBar()
+        } else {
+            if (isLeftSidebarOpen) setLeftSidebarOpen(false)
+            if (isRightSidebarOpen) setRightSidebarOpen(false)
+            binding.leftUsbTab.visibility = View.GONE
+            binding.sideTab.visibility = View.GONE
+            binding.hudBarContainer.visibility = View.GONE
+
+            binding.usbScannerOverlay.alpha = 1f
+            binding.usbScannerOverlay.visibility = View.VISIBLE
+
+            when (status.phase) {
+                UvcConnPhase.SCANNING, UvcConnPhase.IDLE -> {
+                    binding.usbRadarView.accentColor = Color.parseColor("#38BDF8")
+                    binding.txtUsbScanTitle.text = "MEMINDAI PORT USB OTG..."
+                    binding.txtUsbScanSub.text =
+                        status.detailMessage.ifEmpty { "Silakan hubungkan konektor OTG Mikroskop USB ke HP Anda" }
+                    binding.txtUsbScanStep.text = "[USB-HOST] Menunggu deteksi perangkat UVC..."
+                    binding.txtUsbScanStep.setTextColor(Color.parseColor("#38BDF8"))
+                }
+                UvcConnPhase.PERMISSION -> {
+                    binding.usbRadarView.accentColor = Color.parseColor("#FBBF24")
+                    binding.txtUsbScanTitle.text = "MENUNGGU IZIN AKSES USB"
+                    binding.txtUsbScanSub.text =
+                        "Centang kotak 'Selalu izinkan' pada jendela sistem Android lalu tekan OK"
+                    binding.txtUsbScanStep.text = "[AUTH] Menunggu persetujuan pengguna..."
+                    binding.txtUsbScanStep.setTextColor(Color.parseColor("#FDE047"))
+                }
+                UvcConnPhase.CONNECTING -> {
+                    binding.usbRadarView.accentColor = Color.parseColor("#34D399")
+                    binding.txtUsbScanTitle.text = "MEMBUKA STREAM RESOLUSI TINGGI..."
+                    binding.txtUsbScanSub.text = status.detailMessage
+                    binding.txtUsbScanStep.text = "[UVC-ISP] Mengunci resolusi maksimal & anti-delay..."
+                    binding.txtUsbScanStep.setTextColor(Color.parseColor("#6EE7B7"))
+                }
+                UvcConnPhase.RECONNECTING -> {
+                    binding.usbRadarView.accentColor = Color.parseColor("#FBBF24")
+                    binding.txtUsbScanTitle.text = "MENYAMBUNG ULANG JALUR OTG..."
+                    binding.txtUsbScanSub.text = status.detailMessage
+                    binding.txtUsbScanStep.text = "[AUTO-RECOVERY] Menstabilkan kontak D+/D- kamera..."
+                    binding.txtUsbScanStep.setTextColor(Color.parseColor("#FDE047"))
+                }
+                UvcConnPhase.ERROR -> {
+                    binding.usbRadarView.accentColor = Color.parseColor("#FB7185")
+                    binding.txtUsbScanTitle.text = "KONEKSI KAMERA USB TERTUNDA"
+                    binding.txtUsbScanSub.text = status.detailMessage
+                    binding.txtUsbScanStep.text = "[STATUS] Ketuk Pindai Ulang atau periksa konektor OTG"
+                    binding.txtUsbScanStep.setTextColor(Color.parseColor("#FDA4AF"))
+                }
+                UvcConnPhase.STREAMING -> Unit
+            }
+        }
+    }
+
+    private fun rebuildUvcModeSelector(modes: List<UvcVideoModeOption>, activeKey: String) {
+        val sig = modes.joinToString("|") { it.key } + "#$activeKey"
+        if (sig == renderedModeKeysSignature) return
+        renderedModeKeysSignature = sig
+
+        binding.modeListContainer.removeAllViews()
+        val dp = resources.displayMetrics.density
+
+        for (opt in modes) {
+            val isSelected = (opt.key == activeKey)
+            val tv = TextView(this).apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    (32 * dp).roundToInt()
+                ).apply {
+                    bottomMargin = (4 * dp).roundToInt()
+                }
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding((10 * dp).roundToInt(), 0, (10 * dp).roundToInt(), 0)
+                text = (if (isSelected) "● " else "○ ") + opt.label
+                textSize = 10f
+                setTypeface(android.graphics.Typeface.MONOSPACE, android.graphics.Typeface.BOLD)
+                setBackgroundResource(if (isSelected) R.drawable.bg_tile_active else R.drawable.bg_seg_container)
+                setTextColor(Color.parseColor(if (isSelected) "#E0F2FE" else "#94A3B8"))
+                isClickable = true
+                isFocusable = true
+                setOnClickListener {
+                    savedUvcModeKey = opt.key
+                    savePrefs()
+                    renderedModeKeysSignature = ""
+                    uvcEngine.selectVideoMode(opt.key)
+                    showTopNotice("Resolusi: ${opt.label}")
+                }
+            }
+            binding.modeListContainer.addView(tv)
+        }
+    }
+
+    // ==================== IZIN KAMERA HP ====================
 
     private fun requiredPermissions(): Array<String> {
         val list = mutableListOf(Manifest.permission.CAMERA)
@@ -300,13 +697,11 @@ class MainActivity : AppCompatActivity() {
         ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) ==
             PackageManager.PERMISSION_GRANTED
 
-    private fun ensurePermissionsAndStart() {
+    private fun requestCameraPermissions() {
         val missing = requiredPermissions().filter {
             ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
         }
-        if (missing.isEmpty()) {
-            startActiveVideoSource()
-        } else {
+        if (missing.isNotEmpty()) {
             ActivityCompat.requestPermissions(this, missing.toTypedArray(), REQ_PERMISSIONS)
         }
     }
@@ -319,14 +714,19 @@ class MainActivity : AppCompatActivity() {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode == REQ_PERMISSIONS) {
             if (hasCameraPermission()) {
-                startActiveVideoSource()
+                if (pendingPhoneCameraAfterPerm) {
+                    pendingPhoneCameraAfterPerm = false
+                    enterWorkspace(WorkspaceMode.PHONE_CAMERA)
+                }
             } else {
-                Toast.makeText(this, "Izin kamera diperlukan untuk mikroskop", Toast.LENGTH_LONG).show()
+                pendingPhoneCameraAfterPerm = false
+                Toast.makeText(this, "Izin kamera diperlukan untuk mode Kamera HP", Toast.LENGTH_LONG).show()
             }
         }
     }
 
-    // ==================== GESTUR LAYAR PENUH ====================
+    // ==================== GESTUR LAYAR PENUH (TERPISAH SESUAI MODE) ====================
+
     @SuppressLint("ClickableViewAccessibility")
     private fun setupGestures() {
         scaleDetector = ScaleGestureDetector(
@@ -342,32 +742,21 @@ class MainActivity : AppCompatActivity() {
 
                 override fun onScale(detector: ScaleGestureDetector): Boolean {
                     if (isLocked) return false
-                    val factor = detector.scaleFactor
-                    val delta = factor - 1.0f
+                    val delta = detector.scaleFactor - 1.0f
+                    if (abs(delta) <= 0.004f) return true
 
-                    if (usbController.isConnected()) {
-                        val now = System.currentTimeMillis()
-                        if (now - lastZoomCmdMs < 55L) return true
-                        if (abs(delta) > 0.012f) {
-                            lastZoomCmdMs = now
-                            val sens = 110f + speedZoom * 2.2f
-                            val steps = (delta * sens).roundToInt()
-                            if (steps != 0) {
-                                usbController.sendZoom(steps)
-                                showCenterToast(if (steps > 0) "ZOOM +" else "ZOOM −")
-                            }
-                        }
-                    } else if (abs(delta) > 0.004f) {
-                        // Saat Nano belum terhubung, cubit 2 jari memperbesar gambar live secara halus
-                        digitalZoomFrac = (digitalZoomFrac + delta * 0.45f).coerceIn(0f, 1f)
-                        val z = if (uvcStatus.streaming) {
-                            uvcEngine.setZoomFraction(digitalZoomFrac)
-                        } else {
-                            cameraController.setCameraZoomFraction(digitalZoomFrac)
-                        }
-                        binding.barZoomHp.setProgressSilently(digitalZoomFrac)
-                        binding.barZoomHp.valueLabel = String.format(Locale.US, "%.1fx", z)
-                        showCenterToast(String.format(Locale.US, "ZOOM %.1fx", z))
+                    if (workspace == WorkspaceMode.USB_MICROSCOPE && uvcStatus.streaming) {
+                        // Cubit 2 jari memperbesar layar kamera USB secara mulus saat objek kurang dekat
+                        usbZoomFrac = (usbZoomFrac + delta * 0.45f).coerceIn(0f, 1f)
+                        val z = uvcEngine.setZoomFraction(usbZoomFrac)
+                        syncZoomReadoutUi()
+                        showTopNotice(String.format(Locale.US, "ZOOM LAYAR %.1fx", z))
+                        updateHudBar()
+                    } else if (workspace == WorkspaceMode.PHONE_CAMERA) {
+                        hpZoomFrac = (hpZoomFrac + delta * 0.45f).coerceIn(0f, 1f)
+                        val z = cameraController.setCameraZoomFraction(hpZoomFrac)
+                        syncZoomReadoutUi()
+                        showTopNotice(String.format(Locale.US, "ZOOM HP %.1fx", z))
                         updateHudBar()
                     }
                     return true
@@ -378,7 +767,7 @@ class MainActivity : AppCompatActivity() {
         binding.touchOverlay.setOnTouchListener { _, event ->
             if (isLocked) {
                 if (event.actionMasked == MotionEvent.ACTION_DOWN) {
-                    showCenterToast("LOCKED")
+                    showTopNotice("LAYAR TERKUNCI")
                 }
                 return@setOnTouchListener true
             }
@@ -413,18 +802,20 @@ class MainActivity : AppCompatActivity() {
                                 lastFocusCmdMs = now
                                 lastDragX = event.x
                                 autofocus.cancel()
-                                val sens = 0.25f + (speedFocus / 100f) * 0.55f
-                                val steps = (stepDx * sens).roundToInt()
-                                if (steps != 0) {
-                                    if (usbController.isConnected()) {
+
+                                if (workspace == WorkspaceMode.USB_MICROSCOPE && usbController.isConnected()) {
+                                    val sens = 0.25f + (speedFocus / 100f) * 0.55f
+                                    val steps = (stepDx * sens).roundToInt()
+                                    if (steps != 0) {
                                         usbController.sendFocus(steps)
-                                        showCenterToast(if (steps > 0) "FOKUS +" else "FOKUS −")
-                                    } else if (!uvcStatus.streaming) {
-                                        val deltaFrac = (stepDx / binding.touchOverlay.width.coerceAtLeast(300)) * 1.4f
-                                        if (cameraController.adjustPhoneManualFocus(deltaFrac)) {
-                                            val pct = (cameraController.phoneFocusFraction * 100f).roundToInt()
-                                            showCenterToast("FOKUS HP $pct%")
-                                        }
+                                        showTopNotice(if (steps > 0) "FOKUS USB +" else "FOKUS USB −")
+                                    }
+                                } else if (workspace == WorkspaceMode.PHONE_CAMERA) {
+                                    val deltaFrac = (stepDx / binding.touchOverlay.width.coerceAtLeast(300)) * 1.4f
+                                    if (cameraController.adjustPhoneManualFocus(deltaFrac)) {
+                                        val pct = (cameraController.phoneFocusFraction * 100f).roundToInt()
+                                        syncHpFocusAndTorchUi()
+                                        showTopNotice("FOKUS MAKRO HP $pct%")
                                     }
                                 }
                             }
@@ -450,137 +841,127 @@ class MainActivity : AppCompatActivity() {
         val nx = (x / viewW).coerceIn(0.12f, 0.88f)
         val ny = (y / viewH).coerceIn(0.12f, 0.88f)
 
-        binding.focusReticleIcon.setImageResource(R.drawable.ic_focus_reticle)
-        binding.focusReticleLabel.text = "AF"
-        binding.focusReticleLabel.setTextColor(Color.parseColor("#7DD3FC"))
+        if (workspace == WorkspaceMode.PHONE_CAMERA) {
+            showFocusReticleAt(x, y, "AF", "#7DD3FC", locked = false)
+            cameraController.triggerPhoneTapToFocus(nx, ny) {
+                syncHpFocusAndTorchUi()
+                binding.focusReticleIcon.setImageResource(R.drawable.ic_focus_reticle_locked)
+                binding.focusReticleLabel.text = "LOCKED"
+                binding.focusReticleLabel.setTextColor(Color.parseColor("#86EFAC"))
+                mainHandler.removeCallbacks(focusHideRunnable)
+                mainHandler.postDelayed(focusHideRunnable, 900L)
+            }
+        } else if (workspace == WorkspaceMode.USB_MICROSCOPE && usbController.isConnected()) {
+            showFocusReticleAt(x, y, "AF USB", "#7DD3FC", locked = false)
+            autofocus.start(nx, ny)
+        }
+    }
+
+    private fun showFocusReticleAt(x: Float, y: Float, label: String, hexColor: String, locked: Boolean) {
+        binding.focusReticleIcon.setImageResource(
+            if (locked) R.drawable.ic_focus_reticle_locked else R.drawable.ic_focus_reticle
+        )
+        binding.focusReticleLabel.text = label
+        binding.focusReticleLabel.setTextColor(Color.parseColor(hexColor))
         binding.focusReticleContainer.visibility = View.VISIBLE
         binding.focusReticleContainer.post {
             binding.focusReticleContainer.x = x - binding.focusReticleContainer.width / 2f
             binding.focusReticleContainer.y = y - binding.focusReticleContainer.height / 2f
         }
         mainHandler.removeCallbacks(focusHideRunnable)
-
-        if (usbController.isConnected()) {
-            if (!uvcStatus.streaming && cameraController.isRecording) {
-                binding.focusReticleContainer.visibility = View.GONE
-                showCenterToast("AF MATI SAAT REKAM HP")
-                return
-            }
-            autofocus.start(nx, ny)
-        } else if (uvcStatus.streaming) {
-            binding.focusReticleIcon.setImageResource(R.drawable.ic_focus_reticle_locked)
-            binding.focusReticleLabel.text = "UVC"
-            binding.focusReticleLabel.setTextColor(Color.parseColor("#86EFAC"))
-            mainHandler.postDelayed(focusHideRunnable, 750L)
-        } else {
-            cameraController.triggerPhoneTapToFocus(nx, ny) {
-                binding.focusReticleIcon.setImageResource(R.drawable.ic_focus_reticle_locked)
-                binding.focusReticleLabel.text = "OK"
-                binding.focusReticleLabel.setTextColor(Color.parseColor("#86EFAC"))
-                mainHandler.removeCallbacks(focusHideRunnable)
-                mainHandler.postDelayed(focusHideRunnable, 950L)
-            }
-        }
     }
 
-    // ==================== PANEL KIRI: 2 BAR VOLUME ZOOM ====================
-    private fun setupLeftZoomPanel() {
-        binding.leftZoomTab.setOnClickListener { setLeftZoomOpen(true) }
-        binding.btnCloseLeftZoom.setOnClickListener { setLeftZoomOpen(false) }
+    // ==================== SIDEBAR KIRI: KHUSUS HARDWARE & LENSA USB ====================
 
-        binding.barZoomUsb.apply {
-            fillColor = Color.parseColor("#CC38BDF8")
-            bottomTitle = "LENSA"
-            valueLabel = "0%"
-            setProgressSilently(0f)
-            onProgressChanged = { prog, fromUser ->
-                val pct = (prog * 100f).roundToInt()
-                valueLabel = "$pct%"
-                if (fromUser) {
-                    val targetSteps = (prog * 1000f).roundToInt()
-                    val now = System.currentTimeMillis()
-                    if (now - lastUsbBarCmdMs >= 45L || pct == 0 || pct == 100) {
-                        val delta = targetSteps - usbZoomBarSteps
-                        if (abs(delta) >= 3) {
-                            lastUsbBarCmdMs = now
-                            usbZoomBarSteps = targetSteps
-                            usbController.sendZoom(delta)
-                        }
-                    }
-                }
+    private fun setupLeftUsbSidebar() {
+        binding.leftUsbTab.setOnClickListener { setLeftSidebarOpen(true) }
+        binding.btnCloseLeftUsb.setOnClickListener { setLeftSidebarOpen(false) }
+
+        binding.btnUsbRescanNow.setOnClickListener {
+            uvcEngine.scanAndConnect(manualTrigger = true)
+        }
+        binding.btnRescanUvcSidebar.setOnClickListener {
+            uvcEngine.scanAndConnect(manualTrigger = true)
+        }
+
+        binding.btnAntiGlare.setOnClickListener {
+            savedAntiGlare = !savedAntiGlare
+            uvcEngine.setAntiGlareMode(savedAntiGlare)
+            syncIspControlsUi()
+            savePrefs()
+            showTopNotice(if (savedAntiGlare) "ANTI-DELAY & ANTI-SILAU: ON" else "MODE CAHAYA STANDAR")
+        }
+
+        binding.seekSharpness.setOnSeekBarChangeListener(simpleSeek { p ->
+            savedSharpness = p
+            binding.valSharpness.text = "$savedSharpness%"
+            uvcEngine.setSharpness(savedSharpness)
+            savePrefs()
+        })
+
+        binding.seekContrast.setOnSeekBarChangeListener(simpleSeek { p ->
+            savedContrast = 50 + p
+            binding.valContrast.text = "$savedContrast%"
+            uvcEngine.setContrast(savedContrast)
+            savePrefs()
+        })
+
+        binding.seekUsbExposure.setOnSeekBarChangeListener(simpleSeek { p ->
+            savedUsbExposure = 50 + p
+            binding.valUsbExposure.text = "$savedUsbExposure%"
+            uvcEngine.setExposurePercent(savedUsbExposure)
+            savePrefs()
+        })
+
+        binding.btnResetIsp.setOnClickListener {
+            uvcEngine.resetImageTuning()
+            savedSharpness = uvcEngine.sharpnessPercent
+            savedContrast = uvcEngine.contrastPercent
+            savedUsbExposure = uvcEngine.exposurePercent
+            savedAntiGlare = uvcEngine.antiGlareFastMode
+            syncIspControlsUi()
+            savePrefs()
+            showTopNotice("Setelan gambar dikembalikan ke standar tajam")
+        }
+
+        // Lipat / Buka bagian Motor USB Nano
+        binding.btnToggleNanoUsbSection.setOnClickListener {
+            isNanoSectionExpanded = !isNanoSectionExpanded
+            binding.nanoUsbControlsBody.visibility = if (isNanoSectionExpanded) View.VISIBLE else View.GONE
+            binding.txtNanoSectionHeader.text =
+                if (isNanoSectionExpanded) "MOTOR & ARAH LENSA USB ▴" else "MOTOR & ARAH LENSA USB ▾"
+            if (isNanoSectionExpanded && !usbController.isConnected()) {
+                usbController.scanAndConnect(askPermission = true)
             }
         }
 
-        binding.barZoomHp.apply {
-            fillColor = Color.parseColor("#CC4ADE80")
-            bottomTitle = "LAYAR"
-            valueLabel = "1.0x"
-            setProgressSilently(0f)
-            onProgressChanged = { prog, fromUser ->
-                if (fromUser) {
-                    digitalZoomFrac = prog
-                    val z = if (uvcStatus.streaming) {
-                        uvcEngine.setZoomFraction(prog)
-                    } else {
-                        cameraController.setCameraZoomFraction(prog)
-                    }
-                    valueLabel = String.format(Locale.US, "%.1fx", z)
-                    updateHudBar()
-                }
-            }
-        }
-    }
-
-    // ==================== SIDEBAR PRO CONTROLS ====================
-    private fun setupSidebarControls() {
-        binding.sideTab.setOnClickListener { setSidebarOpen(true) }
-        binding.btnCloseSidebar.setOnClickListener { setSidebarOpen(false) }
-        binding.sidebarBackdrop.setOnClickListener {
-            if (isRightSidebarOpen) setSidebarOpen(false)
-            if (isLeftZoomOpen) setLeftZoomOpen(false)
-        }
-
-        // Pilihan sumber kamera: UVC USB vs Kamera HP
-        binding.btnSrcUvc.setOnClickListener {
-            uvcEngine.preferInternalCamera = false
-            uvcEngine.scanAndConnect(showFeedbackIfMissing = true)
-        }
-        binding.btnSrcHp.setOnClickListener {
-            if (uvcStatus.streaming) {
-                uvcEngine.switchToInternalCamera()
-                showCenterToast("KAMERA HP")
-            } else {
-                updateCameraSourceButtons(uvcActive = false)
-                showCenterToast("KAMERA HP AKTIF")
-            }
-        }
-
-        // Tombol Zoom & Fokus mendukung Ketuk 1x (presisi) DAN Tekan-Tahan (jalan mulus sampai dilepas)
         bindHoldStepperButton(
             view = binding.btnZoomIn,
             onSingleStep = {
-                usbController.sendZoom(25)
-                showCenterToast("ZOOM +")
+                ensureNanoConnectedOrHint {
+                    usbController.sendZoom(25)
+                    showTopNotice("ZOOM LENSA +")
+                }
             },
             onHoldTick = {
                 if (usbController.isConnected()) {
                     val step = (18 + speedZoom / 2).coerceIn(20, 70)
                     usbController.sendZoom(step)
-                    showCenterToast("ZOOM ++")
                 }
             }
         )
         bindHoldStepperButton(
             view = binding.btnZoomOut,
             onSingleStep = {
-                usbController.sendZoom(-25)
-                showCenterToast("ZOOM −")
+                ensureNanoConnectedOrHint {
+                    usbController.sendZoom(-25)
+                    showTopNotice("ZOOM LENSA −")
+                }
             },
             onHoldTick = {
                 if (usbController.isConnected()) {
                     val step = (18 + speedZoom / 2).coerceIn(20, 70)
                     usbController.sendZoom(-step)
-                    showCenterToast("ZOOM −−")
                 }
             }
         )
@@ -588,12 +969,9 @@ class MainActivity : AppCompatActivity() {
             view = binding.btnFocusPlus,
             onSingleStep = {
                 autofocus.cancel()
-                if (usbController.isConnected()) {
+                ensureNanoConnectedOrHint {
                     usbController.sendFocus(12)
-                    showCenterToast("FOKUS +")
-                } else if (!uvcStatus.streaming && cameraController.adjustPhoneManualFocus(0.06f)) {
-                    val pct = (cameraController.phoneFocusFraction * 100f).roundToInt()
-                    showCenterToast("FOKUS HP $pct%")
+                    showTopNotice("FOKUS LENSA +")
                 }
             },
             onHoldTick = {
@@ -601,10 +979,6 @@ class MainActivity : AppCompatActivity() {
                 if (usbController.isConnected()) {
                     val step = (14 + speedFocus / 2).coerceIn(16, 65)
                     usbController.sendFocus(step)
-                    showCenterToast("FOKUS ++")
-                } else if (!uvcStatus.streaming && cameraController.adjustPhoneManualFocus(0.04f)) {
-                    val pct = (cameraController.phoneFocusFraction * 100f).roundToInt()
-                    showCenterToast("FOKUS HP $pct%")
                 }
             }
         )
@@ -612,12 +986,9 @@ class MainActivity : AppCompatActivity() {
             view = binding.btnFocusMin,
             onSingleStep = {
                 autofocus.cancel()
-                if (usbController.isConnected()) {
+                ensureNanoConnectedOrHint {
                     usbController.sendFocus(-12)
-                    showCenterToast("FOKUS −")
-                } else if (!uvcStatus.streaming && cameraController.adjustPhoneManualFocus(-0.06f)) {
-                    val pct = (cameraController.phoneFocusFraction * 100f).roundToInt()
-                    showCenterToast("FOKUS HP $pct%")
+                    showTopNotice("FOKUS LENSA −")
                 }
             },
             onHoldTick = {
@@ -625,29 +996,85 @@ class MainActivity : AppCompatActivity() {
                 if (usbController.isConnected()) {
                     val step = (14 + speedFocus / 2).coerceIn(16, 65)
                     usbController.sendFocus(-step)
-                    showCenterToast("FOKUS −−")
-                } else if (!uvcStatus.streaming && cameraController.adjustPhoneManualFocus(-0.04f)) {
-                    val pct = (cameraController.phoneFocusFraction * 100f).roundToInt()
-                    showCenterToast("FOKUS HP $pct%")
                 }
             }
         )
 
         binding.btnAfNow.setOnClickListener {
-            setSidebarOpen(false)
-            triggerTapToFocus(binding.touchOverlay.width / 2f, binding.touchOverlay.height / 2f)
+            ensureNanoConnectedOrHint {
+                setLeftSidebarOpen(false)
+                triggerTapToFocus(binding.touchOverlay.width / 2f, binding.touchOverlay.height / 2f)
+            }
         }
 
-        // Foto & Rekam ke Galeri (otomatis mengikuti sumber aktif UVC / Kamera HP)
+        binding.btnInvert.setOnClickListener {
+            isInverted = !isInverted
+            savePrefs()
+            usbController.sendInvertZoom(isInverted)
+            usbController.sendInvertFocus(isInverted)
+            binding.btnInvert.setBackgroundResource(
+                if (isInverted) R.drawable.bg_tile_active else R.drawable.bg_seg_container
+            )
+            showTopNotice(if (isInverted) "ARAH PUTAR: BALIK" else "ARAH PUTAR: NORMAL")
+        }
+
+        binding.btnStop.setOnClickListener {
+            autofocus.cancel()
+            usbController.sendStop()
+            showTopNotice("MOTOR STOP (0 mA)")
+        }
+
+        syncIspControlsUi()
+    }
+
+    private fun ensureNanoConnectedOrHint(action: () -> Unit) {
+        if (usbController.isConnected()) {
+            action()
+        } else {
+            val found = usbController.scanAndConnect(askPermission = true)
+            if (!found) {
+                showTopNotice("Mode Potensio Mandiri aktif (Nano tidak dicolok ke HP)")
+            }
+        }
+    }
+
+    private fun syncIspControlsUi() {
+        binding.seekSharpness.progress = savedSharpness
+        binding.valSharpness.text = "$savedSharpness%"
+        binding.seekContrast.progress = (savedContrast - 50).coerceIn(0, 100)
+        binding.valContrast.text = "$savedContrast%"
+        binding.seekUsbExposure.progress = (savedUsbExposure - 50).coerceIn(0, 100)
+        binding.valUsbExposure.text = "$savedUsbExposure%"
+
+        binding.btnAntiGlare.setBackgroundResource(
+            if (savedAntiGlare) R.drawable.bg_tile_active else R.drawable.bg_seg_container
+        )
+        binding.btnAntiGlare.setTextColor(
+            Color.parseColor(if (savedAntiGlare) "#E0F2FE" else "#94A3B8")
+        )
+        binding.btnAntiGlare.text =
+            if (savedAntiGlare) "ANTI-DELAY & ANTI-SILAU: ON" else "ANTI-DELAY & ANTI-SILAU: OFF"
+    }
+
+    // ==================== SIDEBAR KANAN: ALAT KERJA & TAMPILAN ====================
+
+    private fun setupRightSidebar() {
+        binding.sideTab.setOnClickListener { setRightSidebarOpen(true) }
+        binding.btnCloseSidebar.setOnClickListener { setRightSidebarOpen(false) }
+        binding.sidebarBackdrop.setOnClickListener {
+            if (isLeftSidebarOpen) setLeftSidebarOpen(false)
+            if (isRightSidebarOpen) setRightSidebarOpen(false)
+        }
+
         binding.btnSnap.setOnClickListener {
-            setSidebarOpen(false)
-            if (uvcStatus.streaming) {
+            setRightSidebarOpen(false)
+            if (workspace == WorkspaceMode.USB_MICROSCOPE && uvcStatus.streaming) {
                 uvcEngine.capturePhoto { ok ->
-                    showCenterToast(if (ok) "FOTO USB → GALERI" else "GAGAL SIMPAN FOTO")
+                    showTopNotice(if (ok) "FOTO USB TERSIMPAN KE GALERI" else "GAGAL SIMPAN FOTO")
                 }
-            } else {
+            } else if (workspace == WorkspaceMode.PHONE_CAMERA) {
                 cameraController.capturePhoto { ok ->
-                    showCenterToast(if (ok) "FOTO → GALERI" else "GAGAL SIMPAN FOTO")
+                    showTopNotice(if (ok) "FOTO HP TERSIMPAN KE GALERI" else "GAGAL SIMPAN FOTO")
                 }
             }
         }
@@ -660,23 +1087,308 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        // Kontrol Zoom Layar dengan tombol [ - ] dan [ + ] (tanpa bar volume!)
+        bindHoldStepperButton(
+            view = binding.btnScreenZoomIn,
+            onSingleStep = { stepActiveZoom(+0.25f) },
+            onHoldTick = { stepActiveZoom(+0.18f) }
+        )
+        bindHoldStepperButton(
+            view = binding.btnScreenZoomOut,
+            onSingleStep = { stepActiveZoom(-0.25f) },
+            onHoldTick = { stepActiveZoom(-0.18f) }
+        )
+        binding.btnScreenZoomReset.setOnClickListener {
+            if (workspace == WorkspaceMode.USB_MICROSCOPE) {
+                usbZoomFrac = 0f
+                uvcEngine.setZoomFactorDirect(1.0f)
+            } else if (workspace == WorkspaceMode.PHONE_CAMERA) {
+                hpZoomFrac = 0f
+                cameraController.setCameraZoomDirect(1.0f)
+            }
+            syncZoomReadoutUi()
+            updateHudBar()
+            showTopNotice("ZOOM RESET 1.0x")
+        }
+
+        // Fitur Eksklusif Kamera HP
+        binding.btnHpTorch.setOnClickListener {
+            if (!cameraController.isTorchAvailable) {
+                showTopNotice("Lampu senter tidak tersedia di kamera ini")
+                return@setOnClickListener
+            }
+            val on = cameraController.toggleTorch()
+            syncHpFocusAndTorchUi()
+            showTopNotice(if (on) "LAMPU SENTER HP: NYALA" else "LAMPU SENTER HP: MATI")
+        }
+
+        bindHoldStepperButton(
+            view = binding.btnHpFocusPlus,
+            onSingleStep = { stepPhoneFocus(+0.06f) },
+            onHoldTick = { stepPhoneFocus(+0.04f) }
+        )
+        bindHoldStepperButton(
+            view = binding.btnHpFocusMin,
+            onSingleStep = { stepPhoneFocus(-0.06f) },
+            onHoldTick = { stepPhoneFocus(-0.04f) }
+        )
+        binding.btnHpAfCenter.setOnClickListener {
+            setRightSidebarOpen(false)
+            triggerTapToFocus(binding.touchOverlay.width / 2f, binding.touchOverlay.height / 2f)
+        }
+        binding.seekHpExposure.setOnSeekBarChangeListener(simpleSeek { p ->
+            val pct = 50 + p
+            binding.valHpExposure.text = "$pct%"
+            cameraController.setExposurePercent(pct)
+        })
+
+        // Tile Rasio Utuh (Fit 1:1) vs Penuh Layar (Fill)
+        binding.btnFitFill.setOnClickListener {
+            if (workspace == WorkspaceMode.USB_MICROSCOPE) {
+                savedUsbFitMode = uvcEngine.toggleFitMode()
+                savePrefs()
+                syncFitFillTileUi()
+                showTopNotice(if (savedUsbFitMode) "RASIO UTUH TAJAM (100% PIKSEL)" else "RASIO PENUH LAYAR")
+            } else if (workspace == WorkspaceMode.PHONE_CAMERA) {
+                val fit = cameraController.toggleFitMode()
+                syncFitFillTileUi()
+                showTopNotice(if (fit) "RASIO UTUH 1:1" else "RASIO PENUH LAYAR")
+            }
+        }
+
+        binding.btnRotate.setOnClickListener {
+            val deg = if (workspace == WorkspaceMode.USB_MICROSCOPE) {
+                uvcEngine.rotate90()
+            } else {
+                cameraController.rotate90()
+            }
+            updateHudBar()
+            showTopNotice("PUTAR ${deg}°")
+        }
+
+        binding.btnMirror.setOnClickListener {
+            val mir = if (workspace == WorkspaceMode.USB_MICROSCOPE) {
+                uvcEngine.toggleMirror()
+            } else {
+                cameraController.toggleMirror()
+            }
+            syncMirrorTileUi()
+            showTopNotice(if (mir) "MIRROR: ON" else "MIRROR: OFF")
+        }
+
+        binding.btnFreeze.setOnClickListener {
+            isFrozenState = !isFrozenState
+            if (workspace == WorkspaceMode.USB_MICROSCOPE) {
+                uvcEngine.isFrozen = isFrozenState
+            } else if (workspace == WorkspaceMode.PHONE_CAMERA) {
+                cameraController.setFrozen(isFrozenState)
+            }
+            binding.btnFreeze.setBackgroundResource(
+                if (isFrozenState) R.drawable.bg_tile_active else R.drawable.bg_tile
+            )
+            binding.badgeFreeze.visibility = if (isFrozenState) View.VISIBLE else View.GONE
+            showTopNotice(if (isFrozenState) "GAMBAR DIBEKUKAN (FREEZE)" else "LIVE AKTIF")
+        }
+
+        binding.btnGrid.setOnClickListener {
+            isGridVisible = !isGridVisible
+            binding.crosshairView.visibility = if (isGridVisible) View.VISIBLE else View.GONE
+            binding.btnGrid.setBackgroundResource(
+                if (isGridVisible) R.drawable.bg_tile_active else R.drawable.bg_tile
+            )
+        }
+
+        binding.btnLock.setOnClickListener {
+            isLocked = !isLocked
+            binding.btnLock.setBackgroundResource(
+                if (isLocked) R.drawable.bg_tile_warn else R.drawable.bg_tile
+            )
+            binding.badgeLock.visibility = if (isLocked) View.VISIBLE else View.GONE
+            showTopNotice(if (isLocked) "SENTUHAN LAYAR DIKUNCI" else "KUNCI LAYAR DIBUKA")
+        }
+
+        binding.btnHud.setOnClickListener {
+            isHudVisible = !isHudVisible
+            if (workspace == WorkspaceMode.USB_MICROSCOPE && uvcStatus.streaming ||
+                workspace == WorkspaceMode.PHONE_CAMERA
+            ) {
+                binding.hudBarContainer.visibility = if (isHudVisible) View.VISIBLE else View.GONE
+            }
+            binding.btnHud.setBackgroundResource(
+                if (isHudVisible) R.drawable.bg_tile_active else R.drawable.bg_tile
+            )
+        }
+
+        val orientViews = listOf(binding.btnOrientAuto, binding.btnOrientP, binding.btnOrientL)
+        fun selectOrient(index: Int, orientation: Int, label: String) {
+            orientViews.forEachIndexed { i, v ->
+                v.setBackgroundResource(if (i == index) R.drawable.bg_seg_active else 0)
+                v.setTextColor(Color.parseColor(if (i == index) "#E0F2FE" else "#94A3B8"))
+            }
+            requestedOrientation = orientation
+            showTopNotice("ORIENTASI: $label")
+        }
+        binding.btnOrientAuto.setOnClickListener {
+            selectOrient(0, ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR, "AUTO")
+        }
+        binding.btnOrientP.setOnClickListener {
+            selectOrient(1, ActivityInfo.SCREEN_ORIENTATION_PORTRAIT, "PORTRAIT")
+        }
+        binding.btnOrientL.setOnClickListener {
+            selectOrient(2, ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE, "LANDSCAPE")
+        }
+    }
+
+    private fun stepActiveZoom(deltaFactor: Float) {
+        if (workspace == WorkspaceMode.USB_MICROSCOPE) {
+            val next = (uvcEngine.zoomFactor + deltaFactor).coerceIn(1.0f, uvcEngine.maxZoomFactor)
+            usbZoomFrac = (next - 1.0f) / (uvcEngine.maxZoomFactor - 1.0f)
+            uvcEngine.setZoomFactorDirect(next)
+            syncZoomReadoutUi()
+            updateHudBar()
+        } else if (workspace == WorkspaceMode.PHONE_CAMERA) {
+            val next = (cameraController.cameraZoomFactor + deltaFactor).coerceIn(1.0f, cameraController.maxCameraZoom)
+            hpZoomFrac = (next - 1.0f) / (cameraController.maxCameraZoom - 1.0f).coerceAtLeast(0.1f)
+            cameraController.setCameraZoomDirect(next)
+            syncZoomReadoutUi()
+            updateHudBar()
+        }
+    }
+
+    private fun stepPhoneFocus(deltaFrac: Float) {
+        if (cameraController.adjustPhoneManualFocus(deltaFrac)) {
+            syncHpFocusAndTorchUi()
+            val pct = (cameraController.phoneFocusFraction * 100f).roundToInt()
+            showTopNotice("FOKUS MAKRO HP $pct%")
+        } else {
+            showTopNotice("Kamera HP ini hanya mendukung Auto Fokus sentuh")
+        }
+    }
+
+    private fun syncZoomReadoutUi() {
+        val z = if (workspace == WorkspaceMode.USB_MICROSCOPE) {
+            uvcEngine.zoomFactor
+        } else {
+            cameraController.cameraZoomFactor
+        }
+        binding.txtScreenZoomVal.text = String.format(Locale.US, "ZOOM %.1fx", z)
+    }
+
+    private fun syncFitFillTileUi() {
+        val isFit = if (workspace == WorkspaceMode.PHONE_CAMERA) {
+            cameraController.fitFullFrame
+        } else {
+            uvcEngine.fitFullFrame
+        }
+        binding.btnFitFill.setBackgroundResource(
+            if (isFit) R.drawable.bg_tile_active else R.drawable.bg_tile
+        )
+        binding.txtFitFillMain.text = if (isFit) "1:1" else "FULL"
+        binding.txtFitFillSub.text = if (isFit) "Utuh" else "Penuh"
+    }
+
+    private fun syncMirrorTileUi() {
+        val mir = if (workspace == WorkspaceMode.PHONE_CAMERA) {
+            cameraController.mirrorHorizontal
+        } else {
+            uvcEngine.mirrorHorizontal
+        }
+        binding.btnMirror.setBackgroundResource(
+            if (mir) R.drawable.bg_tile_active else R.drawable.bg_tile
+        )
+    }
+
+    private fun syncHpFocusAndTorchUi() {
+        val torchOn = cameraController.isTorchOn
+        binding.btnHpTorch.setBackgroundResource(
+            if (torchOn) R.drawable.bg_tile_warn else R.drawable.bg_seg_container
+        )
+        binding.btnHpTorch.setTextColor(
+            Color.parseColor(if (torchOn) "#FEF08A" else "#E2E8F0")
+        )
+        binding.btnHpTorch.text = if (torchOn) "LAMPU SENTER HP: NYALA" else "LAMPU SENTER HP: MATI"
+
+        if (cameraController.isManualFocusActive) {
+            val pct = (cameraController.phoneFocusFraction * 100f).roundToInt()
+            binding.txtHpFocusMode.text = "MAKRO: $pct%"
+        } else {
+            binding.txtHpFocusMode.text = "FOKUS: AUTO"
+        }
+    }
+
+    // ==================== RUANG 3: KONSOL TERMINAL FLASH ARDUINO ====================
+
+    private fun setupArduinoTerminal() {
+        binding.btnTermProbeNow.setOnClickListener {
+            appendTerminalLog(TermLogKind.CMD, "$ usb-probe --scan-serial")
+            val dev = usbController.findAttachedArduinoDevice()
+            if (dev == null) {
+                appendTerminalLog(
+                    TermLogKind.WARN,
+                    "  Tidak ditemukan chip CH340/FTDI/CP210x. Hubungkan kabel Type-C Nano ke OTG HP."
+                )
+            } else {
+                val chip = ArduinoUsbController.detectChipName(dev)
+                val vp = ArduinoUsbController.formatVidPid(dev)
+                appendTerminalLog(TermLogKind.OK, "+ Perangkat ditemukan: $chip [$vp]")
+                usbController.scanAndConnect(askPermission = true)
+                if (usbController.isConnected()) {
+                    usbController.requestStatus()
+                }
+            }
+            refreshArduinoTerminalHeader()
+        }
+
+        binding.btnToggleTermEeprom.setOnClickListener {
+            isTermEepromExpanded = !isTermEepromExpanded
+            binding.termEepromPanel.visibility = if (isTermEepromExpanded) View.VISIBLE else View.GONE
+            binding.btnToggleTermEeprom.text = if (isTermEepromExpanded) "EEPROM ▴" else "EEPROM ▾"
+        }
+
+        binding.btnRunFlashNano.setOnClickListener {
+            if (ArduinoNanoFlasher.isFlashing) return@setOnClickListener
+            binding.txtTermResultBanner.visibility = View.GONE
+            binding.txtRunFlashBtn.text = "⏳ FLASHING..."
+
+            ArduinoNanoFlasher.flashFromAssets(
+                context = this,
+                usbController = usbController,
+                onLog = { kind, line ->
+                    appendTerminalLog(kind, line)
+                },
+                onDone = { success, summary ->
+                    binding.txtRunFlashBtn.text = "▶ MULAI FLASH (.HEX)"
+                    binding.txtTermResultBanner.visibility = View.VISIBLE
+                    binding.txtTermResultBanner.text = summary
+                    if (success) {
+                        binding.txtTermResultBanner.setBackgroundResource(R.drawable.bg_banner_success)
+                        binding.txtTermResultBanner.setTextColor(Color.parseColor("#4ADE80"))
+                    } else {
+                        binding.txtTermResultBanner.setBackgroundResource(R.drawable.bg_banner_success_err)
+                        binding.txtTermResultBanner.setTextColor(Color.parseColor("#FDA4AF"))
+                    }
+                    scrollTerminalToBottom()
+                }
+            )
+        }
+
         binding.seekSpeedZoom.setOnSeekBarChangeListener(simpleSeek { p ->
             speedZoom = p + 1
             binding.valSpeedZoom.text = "$speedZoom%"
             savePrefs()
-            usbController.sendSpeedZoom(speedZoom)
+            if (usbController.isConnected()) {
+                usbController.sendSpeedZoom(speedZoom)
+                appendTerminalLog(TermLogKind.CMD, "$ eeprom-set SZ=$speedZoom%")
+            }
         })
         binding.seekSpeedFocus.setOnSeekBarChangeListener(simpleSeek { p ->
             speedFocus = p + 1
             binding.valSpeedFocus.text = "$speedFocus%"
             savePrefs()
-            usbController.sendSpeedFocus(speedFocus)
-        })
-        binding.seekExposure.setOnSeekBarChangeListener(simpleSeek { p ->
-            val pct = 50 + p
-            binding.valExposure.text = "$pct%"
-            cameraController.setExposurePercent(pct)
-            uvcEngine.setExposurePercent(pct)
+            if (usbController.isConnected()) {
+                usbController.sendSpeedFocus(speedFocus)
+                appendTerminalLog(TermLogKind.CMD, "$ eeprom-set SF=$speedFocus%")
+            }
         })
 
         val modeViews = listOf(binding.btnMode0, binding.btnMode1, binding.btnMode2)
@@ -688,133 +1400,125 @@ class MainActivity : AppCompatActivity() {
                 }
                 currentDriveMode = idx
                 savePrefs()
-                usbController.sendDriveMode(idx)
-                showCenterToast(listOf("HEMAT", "HALUS", "KUAT")[idx])
-            }
-        }
-
-        val orientViews = listOf(binding.btnOrientAuto, binding.btnOrientP, binding.btnOrientL)
-        fun selectOrient(index: Int, orientation: Int, label: String) {
-            orientViews.forEachIndexed { i, v ->
-                v.setBackgroundResource(if (i == index) R.drawable.bg_seg_active else 0)
-            }
-            requestedOrientation = orientation
-            showCenterToast(label)
-        }
-        binding.btnOrientAuto.setOnClickListener {
-            selectOrient(0, ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR, "AUTO")
-        }
-        binding.btnOrientP.setOnClickListener {
-            selectOrient(1, ActivityInfo.SCREEN_ORIENTATION_PORTRAIT, "PORTRAIT")
-        }
-        binding.btnOrientL.setOnClickListener {
-            selectOrient(2, ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE, "LANDSCAPE")
-        }
-
-        binding.btnLock.setOnClickListener {
-            isLocked = !isLocked
-            binding.btnLock.setBackgroundResource(
-                if (isLocked) R.drawable.bg_tile_warn else R.drawable.bg_tile
-            )
-            binding.badgeLock.visibility = if (isLocked) View.VISIBLE else View.GONE
-            showCenterToast(if (isLocked) "LOCK" else "UNLOCK")
-        }
-
-        binding.btnFreeze.setOnClickListener {
-            isFrozenState = !isFrozenState
-            cameraController.setFrozen(isFrozenState)
-            uvcEngine.isFrozen = isFrozenState
-            binding.btnFreeze.setBackgroundResource(
-                if (isFrozenState) R.drawable.bg_tile_active else R.drawable.bg_tile
-            )
-            binding.badgeFreeze.visibility = if (isFrozenState) View.VISIBLE else View.GONE
-            showCenterToast(if (isFrozenState) "FREEZE" else "LIVE")
-        }
-
-        binding.btnRotate.setOnClickListener {
-            val deg = if (uvcStatus.streaming) {
-                uvcEngine.rotate90()
-            } else {
-                cameraController.rotate90()
-            }
-            showCenterToast("${deg}°")
-        }
-
-        binding.btnMirror.setOnClickListener {
-            val mir = if (uvcStatus.streaming) {
-                uvcEngine.toggleMirror()
-            } else {
-                cameraController.toggleMirror()
-            }
-            binding.btnMirror.setBackgroundResource(
-                if (mir) R.drawable.bg_tile_active else R.drawable.bg_tile
-            )
-            showCenterToast(if (mir) "MIRROR ON" else "MIRROR OFF")
-        }
-
-        binding.btnGrid.setOnClickListener {
-            isGridVisible = !isGridVisible
-            binding.crosshairView.visibility = if (isGridVisible) View.VISIBLE else View.GONE
-            binding.btnGrid.setBackgroundResource(
-                if (isGridVisible) R.drawable.bg_tile_active else R.drawable.bg_tile
-            )
-        }
-
-        binding.btnHud.setOnClickListener {
-            isHudVisible = !isHudVisible
-            binding.hudText.visibility = if (isHudVisible) View.VISIBLE else View.GONE
-            binding.btnHud.setBackgroundResource(
-                if (isHudVisible) R.drawable.bg_tile_active else R.drawable.bg_tile
-            )
-        }
-
-        // In-App Flash Arduino Nano V3 via USB OTG
-        binding.btnFlashNano.setOnClickListener {
-            if (ArduinoNanoFlasher.isFlashing) return@setOnClickListener
-            AlertDialog.Builder(this)
-                .setTitle("Flash Firmware Arduino Nano")
-                .setMessage("Isi ulang firmware MikroskopCam v1.2 ke Arduino Nano melalui USB OTG sekarang?")
-                .setPositiveButton("Flash Sekarang") { _, _ ->
-                    setSidebarOpen(false)
-                    binding.txtFlashNano.text = "FLASHING..."
-                    ArduinoNanoFlasher.flashFromAssets(
-                        context = this,
-                        usbController = usbController,
-                        onProgress = { statusMsg ->
-                            binding.txtFlashNano.text = statusMsg
-                            showCenterToast(statusMsg)
-                        },
-                        onDone = { _, msg ->
-                            binding.txtFlashNano.text = "FLASH NANO (USB)"
-                            showCenterToast(msg)
-                        }
-                    )
+                val label = listOf("HEMAT", "HALUS", "KUAT")[idx]
+                if (usbController.isConnected()) {
+                    usbController.sendDriveMode(idx)
+                    appendTerminalLog(TermLogKind.CMD, "$ eeprom-set DRIVE_MODE=$label ($idx)")
                 }
-                .setNegativeButton("Batal", null)
-                .show()
-        }
-
-        binding.btnInvert.setOnClickListener {
-            isInverted = !isInverted
-            savePrefs()
-            usbController.sendInvertZoom(isInverted)
-            usbController.sendInvertFocus(isInverted)
-            binding.btnInvert.setBackgroundResource(
-                if (isInverted) R.drawable.bg_tile_active else R.drawable.bg_tile
-            )
-            showCenterToast(if (isInverted) "ARAH BALIK" else "ARAH NORMAL")
-        }
-
-        binding.btnStop.setOnClickListener {
-            autofocus.cancel()
-            usbController.sendStop()
-            showCenterToast("STOP (0 mA)")
+            }
         }
     }
 
+    private fun printTerminalBootBanner() {
+        terminalLogBuilder.clear()
+        appendRawColoredLine("================================================", "#38BDF8")
+        appendRawColoredLine(" MIKROSKOPCAM AVR-STK500v1 SCRIPTING CONSOLE", "#E0F2FE")
+        appendRawColoredLine(" Target MCU : ATmega328P (115200 / 57600 bps)", "#94A3B8")
+        appendRawColoredLine(" Paket HEX  : assets/mikroskop_nano.hex", "#94A3B8")
+        appendRawColoredLine("================================================", "#38BDF8")
+        appendTerminalLog(TermLogKind.CMD, "$ usb-watch --auto-detect arduino-nano")
+        val attached = usbController.findAttachedArduinoDevice()
+        if (attached == null) {
+            appendTerminalLog(
+                TermLogKind.INFO,
+                "> Menunggu koneksi OTG... Silakan tancapkan kabel USB Arduino Nano."
+            )
+        }
+    }
+
+    private fun refreshArduinoTerminalHeader() {
+        if (ArduinoNanoFlasher.isFlashing) {
+            binding.termStatusDot.setBackgroundResource(R.drawable.bg_dot_online)
+            binding.txtTermPortStatus.text = "⚡ SEDANG MENULIS MEMORI FLASH ATMEGA328P..."
+            binding.txtTermPortStatus.setTextColor(Color.parseColor("#FDE047"))
+            return
+        }
+
+        if (latestTelemetry.connected) {
+            binding.termStatusDot.setBackgroundResource(R.drawable.bg_dot_online)
+            val vStr = latestTelemetry.voltage?.let { String.format(Locale.US, " • %.2fV", it) } ?: ""
+            binding.txtTermPortStatus.text =
+                "● TERHUBUNG: ${latestTelemetry.chipName} [${latestTelemetry.vidPid}]$vStr"
+            binding.txtTermPortStatus.setTextColor(Color.parseColor("#4ADE80"))
+            lastAnnouncedRawNanoVidPid = latestTelemetry.vidPid
+        } else {
+            val rawDev = usbController.findAttachedArduinoDevice()
+            scanSpinnerIdx = (scanSpinnerIdx + 1) % SPINNER_FRAMES.size
+            val spin = SPINNER_FRAMES[scanSpinnerIdx]
+            if (rawDev != null) {
+                val chip = ArduinoUsbController.detectChipName(rawDev)
+                val vp = ArduinoUsbController.formatVidPid(rawDev)
+                binding.termStatusDot.setBackgroundResource(R.drawable.bg_dot_offline)
+                binding.txtTermPortStatus.text = "$spin TERDETEKSI FISIK: $chip [$vp] — Menunggu izin USB..."
+                binding.txtTermPortStatus.setTextColor(Color.parseColor("#FDE047"))
+                if (lastAnnouncedRawNanoVidPid != vp) {
+                    lastAnnouncedRawNanoVidPid = vp
+                    appendTerminalLog(TermLogKind.INFO, "> Perangkat serial terdeteksi di OTG: $chip [$vp]")
+                }
+            } else {
+                lastAnnouncedRawNanoVidPid = ""
+                binding.termStatusDot.setBackgroundResource(R.drawable.bg_dot_offline)
+                binding.txtTermPortStatus.text = "$spin SCANNING PORT USB OTG... Hubungkan Arduino Nano"
+                binding.txtTermPortStatus.setTextColor(Color.parseColor("#38BDF8"))
+            }
+        }
+    }
+
+    private fun appendTerminalLog(kind: TermLogKind, message: String) {
+        val ts = timeFmt.format(Date())
+        val startTs = terminalLogBuilder.length
+        terminalLogBuilder.append("[$ts] ")
+        terminalLogBuilder.setSpan(
+            ForegroundColorSpan(Color.parseColor("#64748B")),
+            startTs,
+            terminalLogBuilder.length,
+            Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+        )
+
+        val colorHex = when (kind) {
+            TermLogKind.CMD -> "#38BDF8"
+            TermLogKind.INFO -> "#CBD5E1"
+            TermLogKind.PROGRESS -> "#67E8F9"
+            TermLogKind.OK -> "#4ADE80"
+            TermLogKind.WARN -> "#FDE047"
+            TermLogKind.ERROR -> "#FDA4AF"
+        }
+        val startMsg = terminalLogBuilder.length
+        terminalLogBuilder.append(message).append("\n")
+        terminalLogBuilder.setSpan(
+            ForegroundColorSpan(Color.parseColor(colorHex)),
+            startMsg,
+            terminalLogBuilder.length,
+            Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+        )
+
+        binding.txtTerminalLog.text = terminalLogBuilder
+        scrollTerminalToBottom()
+    }
+
+    private fun appendRawColoredLine(line: String, colorHex: String) {
+        val start = terminalLogBuilder.length
+        terminalLogBuilder.append(line).append("\n")
+        terminalLogBuilder.setSpan(
+            ForegroundColorSpan(Color.parseColor(colorHex)),
+            start,
+            terminalLogBuilder.length,
+            Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+        )
+        binding.txtTerminalLog.text = terminalLogBuilder
+    }
+
+    private fun scrollTerminalToBottom() {
+        binding.termScrollView.post {
+            binding.termScrollView.fullScroll(View.FOCUS_DOWN)
+        }
+    }
+
+    // ==================== PEREKAMAN VIDEO ====================
+
     private fun startVideoRecording() {
         autofocus.cancel()
-        setSidebarOpen(false)
+        setRightSidebarOpen(false)
         val onStarted: (Boolean) -> Unit = { started ->
             if (started) {
                 recSeconds = 0
@@ -824,15 +1528,15 @@ class MainActivity : AppCompatActivity() {
                 binding.badgeRec.visibility = View.VISIBLE
                 mainHandler.removeCallbacks(recTimerRunnable)
                 mainHandler.postDelayed(recTimerRunnable, 1000L)
-                showCenterToast("● REKAM")
+                showTopNotice("● MEREKAM VIDEO")
             } else {
-                showCenterToast("GAGAL REKAM VIDEO")
+                showTopNotice("GAGAL MEMULAI REKAMAN")
             }
         }
 
-        if (uvcStatus.streaming) {
+        if (workspace == WorkspaceMode.USB_MICROSCOPE && uvcStatus.streaming) {
             uvcEngine.startRecording(onStarted)
-        } else {
+        } else if (workspace == WorkspaceMode.PHONE_CAMERA) {
             cameraController.startRecording(onStarted)
         }
     }
@@ -847,12 +1551,14 @@ class MainActivity : AppCompatActivity() {
         binding.btnRec.setBackgroundResource(R.drawable.bg_tile)
         binding.txtRecBtn.text = "REKAM"
         binding.badgeRec.visibility = View.GONE
-        showCenterToast(if (saved) "VIDEO → GALERI" else "VIDEO BATAL")
+        showTopNotice(if (saved) "VIDEO TERSIMPAN KE GALERI" else "REKAMAN DIBATALKAN")
     }
 
-    private fun setSidebarOpen(open: Boolean) {
-        if (open && isLeftZoomOpen) {
-            setLeftZoomOpen(false)
+    // ==================== ANIMASI BUKA/TUTUP SIDEBAR ====================
+
+    private fun setRightSidebarOpen(open: Boolean) {
+        if (open && isLeftSidebarOpen) {
+            setLeftSidebarOpen(false)
         }
         isRightSidebarOpen = open
         if (open) {
@@ -864,61 +1570,131 @@ class MainActivity : AppCompatActivity() {
         } else {
             binding.sidebarPanel.animate().translationX(280f).setDuration(180).withEndAction {
                 binding.sidebarPanel.visibility = View.GONE
-                if (!isLeftZoomOpen) binding.sidebarBackdrop.visibility = View.GONE
-                binding.sideTab.visibility = View.VISIBLE
+                if (!isLeftSidebarOpen) binding.sidebarBackdrop.visibility = View.GONE
+                if (workspace == WorkspaceMode.PHONE_CAMERA ||
+                    (workspace == WorkspaceMode.USB_MICROSCOPE && uvcStatus.streaming)
+                ) {
+                    binding.sideTab.visibility = View.VISIBLE
+                }
             }.start()
         }
     }
 
-    private fun setLeftZoomOpen(open: Boolean) {
+    private fun setLeftSidebarOpen(open: Boolean) {
+        if (workspace != WorkspaceMode.USB_MICROSCOPE) return
         if (open && isRightSidebarOpen) {
-            setSidebarOpen(false)
+            setRightSidebarOpen(false)
         }
-        isLeftZoomOpen = open
+        isLeftSidebarOpen = open
         if (open) {
             binding.sidebarBackdrop.visibility = View.VISIBLE
-            binding.leftZoomPanel.visibility = View.VISIBLE
-            binding.leftZoomTab.visibility = View.GONE
-            binding.leftZoomPanel.translationX = -220f
-            binding.leftZoomPanel.animate().translationX(0f).setDuration(200).start()
+            binding.leftUsbSidebar.visibility = View.VISIBLE
+            binding.leftUsbTab.visibility = View.GONE
+            binding.leftUsbSidebar.translationX = -280f
+            binding.leftUsbSidebar.animate().translationX(0f).setDuration(200).start()
         } else {
-            binding.leftZoomPanel.animate().translationX(-220f).setDuration(180).withEndAction {
-                binding.leftZoomPanel.visibility = View.GONE
+            binding.leftUsbSidebar.animate().translationX(-280f).setDuration(180).withEndAction {
+                binding.leftUsbSidebar.visibility = View.GONE
                 if (!isRightSidebarOpen) binding.sidebarBackdrop.visibility = View.GONE
-                binding.leftZoomTab.visibility = View.VISIBLE
+                if (workspace == WorkspaceMode.USB_MICROSCOPE && uvcStatus.streaming) {
+                    binding.leftUsbTab.visibility = View.VISIBLE
+                }
             }.start()
         }
     }
 
-    // ==================== TRANSPARENT TOP HUD ====================
+    // ==================== STATUS BAR INSTRUMEN ATAS (TRANSPARAN + FPS REAL-TIME) ====================
+
     private fun updateHudBar() {
+        if (workspace != WorkspaceMode.USB_MICROSCOPE && workspace != WorkspaceMode.PHONE_CAMERA) return
+
         val batt = batteryMonitor.read()
-        val camTxt = if (uvcStatus.streaming) {
-            "CAM:UVC ${uvcStatus.width}x${uvcStatus.height}"
-        } else {
-            "CAM:HP"
+        val leftSb = SpannableStringBuilder()
+
+        fun appendSpan(txt: String, hexColor: String) {
+            val s = leftSb.length
+            leftSb.append(txt)
+            leftSb.setSpan(
+                ForegroundColorSpan(Color.parseColor(hexColor)),
+                s,
+                leftSb.length,
+                Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+            )
         }
-        val nanoPart = if (latestTelemetry.connected) {
-            val chip = latestTelemetry.chipName.ifEmpty { "OK" }
-            val motorV = latestTelemetry.voltage?.let { String.format(Locale.US, "%.2fV", it) } ?: "--V"
-            "NANO:$chip $motorV ${latestTelemetry.motorState}"
+
+        if (workspace == WorkspaceMode.USB_MICROSCOPE) {
+            val fps = uvcEngine.liveFps
+            val ms = uvcEngine.liveFrameMs
+            appendSpan("● ", if (uvcStatus.streaming) "#4ADE80" else "#FBBF24")
+            val resPart = if (uvcStatus.streaming) {
+                "USB ${uvcStatus.width}×${uvcStatus.height} ${uvcStatus.formatLabel}"
+            } else {
+                "USB SCAN"
+            }
+            appendSpan("$resPart │ ", "#F8FAFC")
+
+            val fpsStr = if (fps > 0.1f) {
+                String.format(Locale.US, "%.1f FPS (%.0fms)", fps, ms)
+            } else {
+                "-- FPS"
+            }
+            val fpsColor = when {
+                fps >= 20f -> "#4ADE80"
+                fps >= 9.5f -> "#67E8F9"
+                fps > 0.1f -> "#FDE047"
+                else -> "#94A3B8"
+            }
+            appendSpan(fpsStr, fpsColor)
         } else {
-            "NANO:OFF"
+            val fps = cameraController.liveFps
+            val ms = cameraController.liveFrameMs
+            appendSpan("● ", "#34D399")
+            appendSpan("HP ${cameraController.previewWidth}×${cameraController.previewHeight} │ ", "#F8FAFC")
+            val fpsStr = if (fps > 0.1f) {
+                String.format(Locale.US, "%.1f FPS (%.0fms)", fps, ms)
+            } else {
+                "-- FPS"
+            }
+            val fpsColor = if (fps >= 22f) "#4ADE80" else "#67E8F9"
+            appendSpan(fpsStr, fpsColor)
+        }
+
+        binding.hudLeftText.text = leftSb
+
+        val activeZ = if (workspace == WorkspaceMode.USB_MICROSCOPE) {
+            uvcEngine.zoomFactor
+        } else {
+            cameraController.cameraZoomFactor
+        }
+        val zoomTxt = String.format(Locale.US, "%.1fx", activeZ)
+        val rotDeg = if (workspace == WorkspaceMode.USB_MICROSCOPE) {
+            uvcEngine.userRotationDeg
+        } else {
+            cameraController.userRotationDeg
+        }
+        val rotPart = if (rotDeg != 0) " ${rotDeg}°" else ""
+        val nanoPart = if (workspace == WorkspaceMode.USB_MICROSCOPE && latestTelemetry.connected) {
+            " │ NANO:OK"
+        } else {
+            ""
         }
         val hpV = String.format(Locale.US, "%.2fV", batt.voltageV)
-        val hpMa = batt.currentMa?.let { "${it}mA" } ?: "--mA"
         val hpTemp = String.format(Locale.US, "%.0f°C", batt.tempC)
-        val zPos = latestTelemetry.zoomPos
-        val fPos = latestTelemetry.focusPos
-        val activeZ = if (uvcStatus.streaming) uvcEngine.zoomFactor else cameraController.cameraZoomFactor
-        val camZ = String.format(Locale.US, "%.1fx", activeZ)
 
-        binding.hudText.text =
-            "$camTxt │ $nanoPart │ HP $hpV $hpMa $hpTemp ${batt.percent}% │ Z:$zPos ($camZ) F:$fPos"
+        binding.hudRightText.text = "$zoomTxt$rotPart$nanoPart │ $hpV $hpTemp ${batt.percent}%"
     }
+
+    // ==================== PREFERENSI PERMANEN ====================
 
     private fun loadSavedPrefs() {
         val sp = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+        savedUvcModeKey = sp.getString("uvc_mode_key", "AUTO") ?: "AUTO"
+        savedSharpness = sp.getInt("uvc_sharpness", 65).coerceIn(0, 100)
+        savedContrast = sp.getInt("uvc_contrast", 108).coerceIn(50, 150)
+        savedUsbExposure = sp.getInt("uvc_exposure", 95).coerceIn(50, 150)
+        savedAntiGlare = sp.getBoolean("uvc_anti_glare", true)
+        savedUsbFitMode = sp.getBoolean("uvc_fit_mode", true)
+
         speedZoom = sp.getInt("speed_zoom", 45).coerceIn(1, 100)
         speedFocus = sp.getInt("speed_focus", 28).coerceIn(1, 100)
         currentDriveMode = sp.getInt("drive_mode", 1).coerceIn(0, 2)
@@ -935,12 +1711,18 @@ class MainActivity : AppCompatActivity() {
             v.setTextColor(Color.parseColor(if (i == currentDriveMode) "#E0F2FE" else "#94A3B8"))
         }
         binding.btnInvert.setBackgroundResource(
-            if (isInverted) R.drawable.bg_tile_active else R.drawable.bg_tile
+            if (isInverted) R.drawable.bg_tile_active else R.drawable.bg_seg_container
         )
     }
 
     private fun savePrefs() {
         getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
+            .putString("uvc_mode_key", savedUvcModeKey)
+            .putInt("uvc_sharpness", savedSharpness)
+            .putInt("uvc_contrast", savedContrast)
+            .putInt("uvc_exposure", savedUsbExposure)
+            .putBoolean("uvc_anti_glare", savedAntiGlare)
+            .putBoolean("uvc_fit_mode", savedUsbFitMode)
             .putInt("speed_zoom", speedZoom)
             .putInt("speed_focus", speedFocus)
             .putInt("drive_mode", currentDriveMode)
@@ -948,11 +1730,13 @@ class MainActivity : AppCompatActivity() {
             .apply()
     }
 
-    private fun showCenterToast(msg: String) {
-        binding.gestureToast.text = msg
-        binding.gestureToast.visibility = View.VISIBLE
-        mainHandler.removeCallbacks(toastHideRunnable)
-        mainHandler.postDelayed(toastHideRunnable, 1100L)
+    private fun showTopNotice(msg: String) {
+        binding.statusNoticeText.animate().cancel()
+        binding.statusNoticeText.alpha = 1f
+        binding.statusNoticeText.text = msg
+        binding.statusNoticeText.visibility = View.VISIBLE
+        mainHandler.removeCallbacks(noticeHideRunnable)
+        mainHandler.postDelayed(noticeHideRunnable, 1300L)
     }
 
     @SuppressLint("ClickableViewAccessibility")
@@ -992,7 +1776,7 @@ class MainActivity : AppCompatActivity() {
                     holding = false
                     mainHandler.removeCallbacks(startHoldRunnable)
                     mainHandler.removeCallbacks(holdRunnable)
-                    if (wasHolding && usbController.isConnected()) {
+                    if (wasHolding && workspace == WorkspaceMode.USB_MICROSCOPE && usbController.isConnected()) {
                         usbController.sendStop()
                     }
                     true

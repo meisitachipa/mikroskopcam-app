@@ -8,10 +8,20 @@ import com.hoho.android.usbserial.driver.UsbSerialPort
 import com.hoho.android.usbserial.driver.UsbSerialProber
 import java.io.BufferedReader
 import java.io.InputStreamReader
+import java.util.Locale
+
+enum class TermLogKind {
+    CMD,
+    INFO,
+    PROGRESS,
+    OK,
+    WARN,
+    ERROR
+}
 
 /**
- * In-App STK500v1 Flasher untuk Arduino Nano V3 (ATmega328P) langsung via USB OTG.
- * Otomatis mencoba New Bootloader (115200) & Old Bootloader (57600) pada CH340 / FTDI / CP210x.
+ * In-App STK500v1 Terminal Flasher untuk Arduino Nano V3 (ATmega328P) langsung via USB OTG.
+ * Mengeluarkan log skrip terminal baris demi baris secara real-time (115200 Optiboot & 57600 Old Bootloader).
  */
 object ArduinoNanoFlasher {
 
@@ -25,12 +35,18 @@ object ArduinoNanoFlasher {
     fun flashFromAssets(
         context: Context,
         usbController: ArduinoUsbController,
-        onProgress: (String) -> Unit,
+        onLog: (TermLogKind, String) -> Unit,
         onDone: (Boolean, String) -> Unit
     ) {
         if (isFlashing) return
         val usbManager = context.getSystemService(Context.USB_SERVICE) as UsbManager
         val mainHandler = Handler(Looper.getMainLooper())
+
+        fun emit(kind: TermLogKind, msg: String) {
+            mainHandler.post { onLog(kind, msg) }
+        }
+
+        emit(TermLogKind.CMD, "$ stk500-flash --mcu atmega328p --hex assets/$ASSET_HEX_NAME")
 
         val drivers = try {
             UsbSerialProber.getDefaultProber().findAllDrivers(usbManager)
@@ -38,15 +54,20 @@ object ArduinoNanoFlasher {
             emptyList()
         }
         if (drivers.isEmpty()) {
-            onDone(false, "NANO BELUM DICOLOK")
+            emit(TermLogKind.ERROR, "! ERROR: Tidak ada perangkat Arduino Nano di port USB OTG.")
+            onDone(false, "GAGAL: ARDUINO NANO BELUM TERHUBUNG KE OTG")
             return
         }
 
         val driver = drivers[0]
         val device = driver.device
+        val chip = ArduinoUsbController.detectChipName(device)
+        val vidPid = ArduinoUsbController.formatVidPid(device)
+
         if (!usbManager.hasPermission(device)) {
+            emit(TermLogKind.WARN, "! Izin USB belum diberikan untuk $chip ($vidPid). Meminta izin...")
             usbController.requestSerialPermission(device)
-            onDone(false, "SETUJUI IZIN USB LALU TEKAN FLASH LAGI")
+            onDone(false, "SETUJUI POP-UP IZIN USB LALU TEKAN FLASH KEMBALI")
             return
         }
 
@@ -56,48 +77,62 @@ object ArduinoNanoFlasher {
 
         Thread {
             var ok = false
-            var resultMsg = "GAGAL SINKRON BOOTLOADER NANO"
+            var resultMsg = "GAGAL SINKRONISASI BOOTLOADER ARDUINO NANO"
             var port: UsbSerialPort? = null
 
             try {
+                emit(TermLogKind.INFO, "> Membaca berkas firmware Intel HEX dari paket aplikasi...")
                 val fwBytes = loadIntelHexFromAssets(context)
-                val conn = usbManager.openDevice(device)
-                    ?: throw IllegalStateException("PORT USB NANO GAGAL DIBUKA")
-                port = driver.ports.firstOrNull()
-                    ?: throw IllegalStateException("PORT SERIAL TIDAK DITEMUKAN")
-                port.open(conn)
+                val totalPages = fwBytes.size / PAGE_SIZE
+                emit(
+                    TermLogKind.OK,
+                    "+ Paket valid: ${fwBytes.size} bytes ($totalPages halaman memori @ ${PAGE_SIZE}B)"
+                )
 
-                val chip = ArduinoUsbController.detectChipName(device)
-                // Coba New Bootloader (115200) lalu Old Bootloader (57600)
+                emit(TermLogKind.INFO, "> Membuka jembatan serial USB $chip [$vidPid]...")
+                val conn = usbManager.openDevice(device)
+                    ?: throw IllegalStateException("Port USB OTG gagal dibuka")
+                port = driver.ports.firstOrNull()
+                    ?: throw IllegalStateException("Endpoint serial tidak ditemukan")
+                port.open(conn)
+                emit(TermLogKind.OK, "+ Jalur serial terbuka. Memulai negosiasi bootloader AVR...")
+
                 val bauds = intArrayOf(115200, 57600)
                 outer@ for (baud in bauds) {
+                    val bootLabel = if (baud == 115200) "Optiboot New" else "ATmegaBOOT Old"
                     for (pulseVariant in 0..1) {
-                        mainHandler.post { onProgress("SYNC $chip @$baud...") }
+                        emit(
+                            TermLogKind.CMD,
+                            "$ sync-avr --baud $baud ($bootLabel) --reset-pulse #${pulseVariant + 1}"
+                        )
                         port.setParameters(baud, 8, UsbSerialPort.STOPBITS_1, UsbSerialPort.PARITY_NONE)
                         resetNanoIntoBootloader(port, pulseVariant)
                         drainInput(port)
 
                         if (syncBootloader(port)) {
-                            if (programPages(port, fwBytes) { pct ->
-                                    mainHandler.post { onProgress("FLASH NANO $pct%") }
-                                }) {
+                            emit(TermLogKind.OK, "+ STK_GET_SYNC [0x30 0x20] -> [0x14 0x10] SINKRON OK @ $baud bps")
+                            if (programPages(port, fwBytes, ::emit)) {
                                 ok = true
-                                resultMsg = "FLASH NANO 100% BERHASIL ($baud)"
+                                resultMsg = "✓ FLASH SUCCESS — ARDUINO NANO SIAP DIGUNAKAN ($baud BPS)"
                                 break@outer
                             }
+                        } else {
+                            emit(TermLogKind.WARN, "  .. tidak ada balasan pada percobaan $baud bps #${pulseVariant + 1}")
                         }
                     }
                 }
             } catch (e: Exception) {
                 ok = false
-                resultMsg = "FLASH ERROR: ${e.message ?: "USB"}"
+                val errTxt = e.message ?: "Kesalahan jalur USB"
+                emit(TermLogKind.ERROR, "! EXCEPTION: $errTxt")
+                resultMsg = "FLASH GAGAL: $errTxt"
             } finally {
                 try { port?.close() } catch (_: Exception) {}
                 isFlashing = false
                 usbController.pausedForFlashing = false
                 mainHandler.postDelayed({
-                    usbController.scanAndConnect()
-                }, 400L)
+                    usbController.scanAndConnect(askPermission = false)
+                }, 450L)
                 val finalOk = ok
                 val finalMsg = resultMsg
                 mainHandler.post { onDone(finalOk, finalMsg) }
@@ -122,12 +157,11 @@ object ArduinoNanoFlasher {
             }
         } catch (_: Exception) {}
         try { port.purgeHwBuffers(true, true) } catch (_: Exception) {}
-        // Mulai tangkap bootloader sejak 65 ms (penting untuk Optiboot cepat di Nano Type-C baru!)
         Thread.sleep(65)
     }
 
     private fun syncBootloader(port: UsbSerialPort): Boolean {
-        val syncCmd = byteArrayOf(0x30, 0x20) // STK_GET_SYNC, CRC_EOP
+        val syncCmd = byteArrayOf(0x30, 0x20)
         for (attempt in 0 until 15) {
             try {
                 drainInput(port)
@@ -145,16 +179,32 @@ object ArduinoNanoFlasher {
     private fun programPages(
         port: UsbSerialPort,
         fw: ByteArray,
-        onPct: (Int) -> Unit
+        emit: (TermLogKind, String) -> Unit
     ): Boolean {
-        // STK_ENTER_PROGMODE
-        stkCmd(port, byteArrayOf(0x50, 0x20), 0) ?: return false
-        // STK_READ_SIGN (pastikan bootloader AVR merespons 3 byte signature dengan benar)
-        val sig = stkCmd(port, byteArrayOf(0x75, 0x20), 3) ?: return false
+        stkCmd(port, byteArrayOf(0x50, 0x20), 0) ?: run {
+            emit(TermLogKind.ERROR, "! Gagal masuk mode pemrograman (STK_ENTER_PROGMODE)")
+            return false
+        }
+        emit(TermLogKind.INFO, "> STK_ENTER_PROGMODE [0x50] -> OK")
+
+        val sig = stkCmd(port, byteArrayOf(0x75, 0x20), 3) ?: run {
+            emit(TermLogKind.ERROR, "! Gagal membaca signature MCU (STK_READ_SIGN)")
+            return false
+        }
         if (sig.size < 3) return false
+        val s0 = sig[0].toInt() and 0xFF
+        val s1 = sig[1].toInt() and 0xFF
+        val s2 = sig[2].toInt() and 0xFF
+        val mcuName = if (s0 == 0x1E && s1 == 0x95 && s2 == 0x0F) "ATmega328P" else "AVR-MCU"
+        emit(
+            TermLogKind.OK,
+            String.format(Locale.US, "+ MCU Signature: 0x%02X 0x%02X 0x%02X (%s Terverifikasi)", s0, s1, s2, mcuName)
+        )
+        emit(TermLogKind.INFO, "> Menulis blok memori Flash (${fw.size} bytes)...")
 
         val totalPages = fw.size / PAGE_SIZE
-        var lastPct = -1
+        var lastLoggedDecile = -1
+
         for (p in 0 until totalPages) {
             val byteAddr = p * PAGE_SIZE
             val wordAddr = byteAddr / 2
@@ -164,7 +214,10 @@ object ArduinoNanoFlasher {
                 ((wordAddr shr 8) and 0xFF).toByte(),
                 0x20
             )
-            stkCmd(port, loadAddr, 0) ?: return false
+            stkCmd(port, loadAddr, 0) ?: run {
+                emit(TermLogKind.ERROR, String.format(Locale.US, "! Gagal set alamat halaman @ 0x%04X", byteAddr))
+                return false
+            }
 
             val progCmd = ByteArray(4 + PAGE_SIZE + 1)
             progCmd[0] = 0x64
@@ -174,17 +227,31 @@ object ArduinoNanoFlasher {
             System.arraycopy(fw, byteAddr, progCmd, 4, PAGE_SIZE)
             progCmd[4 + PAGE_SIZE] = 0x20
 
-            stkCmd(port, progCmd, 0) ?: return false
+            stkCmd(port, progCmd, 0) ?: run {
+                emit(TermLogKind.ERROR, String.format(Locale.US, "! Gagal menulis halaman #%d @ 0x%04X", p + 1, byteAddr))
+                return false
+            }
 
             val pct = ((p + 1) * 100) / totalPages
-            if (pct != lastPct && (pct % 5 == 0 || pct == 100)) {
-                lastPct = pct
-                onPct(pct)
+            val decile = pct / 10
+            if ((decile > lastLoggedDecile && pct >= 10) || p == totalPages - 1) {
+                lastLoggedDecile = decile
+                val filled = (pct * 18) / 100
+                val bar = "█".repeat(filled) + "░".repeat(18 - filled)
+                val endAddr = byteAddr + PAGE_SIZE - 1
+                emit(
+                    TermLogKind.PROGRESS,
+                    String.format(
+                        Locale.US,
+                        "  [%s] %3d%%  Page %02d/%02d (0x%04X..0x%04X) OK",
+                        bar, pct, p + 1, totalPages, byteAddr, endAddr
+                    )
+                )
             }
         }
 
-        // STK_LEAVE_PROGMODE
         stkCmd(port, byteArrayOf(0x51, 0x20), 0)
+        emit(TermLogKind.OK, "+ STK_LEAVE_PROGMODE [0x51] -> Me-reboot ATmega328P ke firmware utama...")
         return true
     }
 
@@ -258,7 +325,7 @@ object ArduinoNanoFlasher {
             }
         }
 
-        if (maxAddr <= 0) throw IllegalStateException("HEX KOSONG")
+        if (maxAddr <= 0) throw IllegalStateException("Berkas HEX kosong")
         val paddedLen = ((maxAddr + PAGE_SIZE - 1) / PAGE_SIZE) * PAGE_SIZE
         val out = ByteArray(paddedLen) { 0xFF.toByte() }
         for ((a, v) in mem) {

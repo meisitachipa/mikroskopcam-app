@@ -11,8 +11,8 @@ android {
         applicationId = "com.mikroskopcam.app"
         minSdk = 21          // Android 5.0 Lollipop
         targetSdk = 35       // Kompatibel penuh sampai Android 15 & Android 16 (API 36)
-        versionCode = 9
-        versionName = "1.2.4"
+        versionCode = 10
+        versionName = "1.3.0"
         vectorDrawables.useSupportLibrary = true
 
         ndk {
@@ -32,6 +32,19 @@ android {
         }
     }
 
+    signingConfigs {
+        create("fixedRelease") {
+            storeFile = file("mikroskopcam-release.p12")
+            storeType = "PKCS12"
+            storePassword = "mikroskop2026"
+            keyAlias = "mikroskopcam"
+            keyPassword = "mikroskop2026"
+            enableV1Signing = true
+            enableV2Signing = true
+            enableV3Signing = true
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = false
@@ -39,8 +52,8 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-            // Sign release APK dengan debug keystore agar langsung bisa di-install di HP
-            signingConfig = signingConfigs.getByName("debug")
+            // Keystore tetap: update APK berikutnya selalu bisa ditimpa langsung tanpa uninstall!
+            signingConfig = signingConfigs.getByName("fixedRelease")
         }
         debug {
             applicationIdSuffix = ".debug"

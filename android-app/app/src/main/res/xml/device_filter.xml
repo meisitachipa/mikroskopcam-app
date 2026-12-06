@@ -1,10 +1,32 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- Kamera USB Eksternal UVC (Modul Webcam Laptop SMK Mugen / Toshiba / Mikroskop USB) -->
+    <!-- Standar Kamera USB UVC & IAD Composite Laptop (SuYin / Dynabook / Toshiba / Mikroskop USB) -->
+    <usb-device class="239" subclass="2" protocol="1" />
     <usb-device class="239" subclass="2" />
     <usb-device class="14" subclass="1" />
     <usb-device class="14" subclass="2" />
     <usb-device class="14" />
+
+    <!-- Vendor ID Resmi Modul Kamera Laptop UVC (agar Android menyimpan izin permanen tanpa pop-up ulang) -->
+    <!-- SuYin (0H9MN5 Dynabook / Dell / Toshiba) = 0x064E -->
+    <usb-device vendor-id="1614" />
+    <!-- Chicony = 0x04F2 -->
+    <usb-device vendor-id="1266" />
+    <!-- Realtek = 0x0BDA -->
+    <usb-device vendor-id="3034" />
+    <!-- Sonix / Microdia = 0x0C45, 0x0C46 -->
+    <usb-device vendor-id="3141" />
+    <usb-device vendor-id="3142" />
+    <!-- SunplusIT = 0x1BCF -->
+    <usb-device vendor-id="7119" />
+    <!-- Bison = 0x5986 -->
+    <usb-device vendor-id="22582" />
+    <!-- Quanta = 0x0408 -->
+    <usb-device vendor-id="1032" />
+    <!-- Cheng Uei / Foxlink = 0x05C8 -->
+    <usb-device vendor-id="1480" />
+    <!-- AzureWave = 0x13D3 -->
+    <usb-device vendor-id="5075" />
 
     <!-- Arduino Nano V3 Clone (CH340 / CH341) -->
     <usb-device vendor-id="6790" />

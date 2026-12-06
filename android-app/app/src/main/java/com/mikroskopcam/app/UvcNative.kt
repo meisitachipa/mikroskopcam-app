@@ -1,10 +1,11 @@
 package com.mikroskopcam.app
 
+import android.graphics.Bitmap
 import java.nio.ByteBuffer
 
 interface UvcStreamListener {
-    fun onNativeFrame(formatType: Int, byteLength: Int)
-    fun onNativeDisconnected()
+    fun onNativeFrame(streamId: Int, formatType: Int, byteLength: Int)
+    fun onNativeDisconnected(streamId: Int)
 }
 
 object UvcNative {
@@ -37,6 +38,7 @@ object UvcNative {
 
     @JvmStatic
     external fun nativeStartStream(
+        streamId: Int,
         fd: Int,
         vsIntf: Int,
         altSetting: Int,
@@ -52,4 +54,7 @@ object UvcNative {
 
     @JvmStatic
     external fun nativeStopStream()
+
+    @JvmStatic
+    external fun nativeSharpenBitmap(bitmap: Bitmap, strength: Int)
 }

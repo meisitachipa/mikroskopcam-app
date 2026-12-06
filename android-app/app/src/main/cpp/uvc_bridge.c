@@ -1,4 +1,5 @@
 #include <jni.h>
+#include <android/bitmap.h>
 #include <android/log.h>
 #include <linux/usbdevice_fs.h>
 #include <sys/ioctl.h>
@@ -13,10 +14,10 @@
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
 
-#define NUM_ISO_URBS 28
-#define NUM_BULK_URBS 6
-#define MAX_URBS 28
-#define MAX_URB_BYTES 16384
+#define NUM_ISO_URBS 32
+#define NUM_BULK_URBS 8
+#define MAX_URBS 32
+#define MAX_URB_BYTES 24576
 
 #define FMT_MJPEG 0
 #define FMT_YUY2  1
@@ -59,6 +60,7 @@ static const uint8_t STD_MJPEG_DHT[420] = {
 typedef struct {
     JavaVM *jvm;
     volatile int running;
+    int stream_id;
     int fd;
     int vs_intf;
     int is_bulk;
@@ -94,6 +96,10 @@ typedef struct {
 
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static UvcStreamCtx *g_ctx = NULL;
+
+static pthread_mutex_t g_sharpen_mtx = PTHREAD_MUTEX_INITIALIZER;
+static uint8_t *g_sharpen_buf = NULL;
+static size_t g_sharpen_cap = 0;
 
 static inline uint8_t clamp_u8(int v) {
     if (v < 0) return 0;
@@ -175,10 +181,10 @@ static void convert_nv12_to_rgba(const uint8_t *src, size_t src_len, uint8_t *ds
 }
 
 static size_t prepare_mjpeg_frame(const uint8_t *src, size_t len, uint8_t *dst, size_t dst_cap) {
-    if (len < 64) return 0;
+    if (len < 128) return 0;
     size_t soi = 0;
     int found_soi = 0;
-    size_t search_lim = len < 128 ? len - 1 : 128;
+    size_t search_lim = len < 256 ? len - 1 : 256;
     for (size_t i = 0; i < search_lim; i++) {
         if (src[i] == 0xFF && src[i + 1] == 0xD8) {
             soi = i;
@@ -190,6 +196,20 @@ static size_t prepare_mjpeg_frame(const uint8_t *src, size_t len, uint8_t *dst, 
 
     const uint8_t *jpg = src + soi;
     size_t jpg_len = len - soi;
+    if (jpg_len < 64) return 0;
+
+    /* Pastikan penanda akhir frame JPEG (EOI 0xFF 0xD9) ada agar gambar separuh tidak bocor */
+    int found_eoi = 0;
+    size_t tail_scan = jpg_len > 64 ? 64 : jpg_len - 2;
+    for (size_t back = 2; back <= tail_scan; back++) {
+        size_t pos = jpg_len - back;
+        if (jpg[pos] == 0xFF && jpg[pos + 1] == 0xD9) {
+            jpg_len = pos + 2;
+            found_eoi = 1;
+            break;
+        }
+    }
+    if (!found_eoi) return 0;
 
     int has_dht = 0;
     size_t sos_pos = 0;
@@ -247,9 +267,10 @@ static void stage_completed_frame(UvcStreamCtx *ctx, size_t frame_len) {
         size_t expected = (ctx->format_type == FMT_NV12)
             ? ((size_t)ctx->width * (size_t)ctx->height * 3) / 2
             : ((size_t)ctx->width * (size_t)ctx->height * 2);
-        /* Require >= 85% valid payload so corrupted partial frames never flicker */
-        if (frame_len < (expected * 85) / 100) return;
-    } else if (frame_len < 64) {
+        /* Wajib 100% utuh agar piksel YUY2/NV12 tidak pernah bergeser menimbulkan garis belang! */
+        if (frame_len < expected) return;
+        frame_len = expected;
+    } else if (frame_len < 128) {
         return;
     }
 
@@ -293,7 +314,10 @@ static void *uvc_deliver_thread(void *arg) {
         if (ctx->format_type == FMT_MJPEG) {
             size_t out_len = prepare_mjpeg_frame(ctx->work_frame, flen, ctx->out_ptr, ctx->out_cap);
             if (out_len > 0 && ctx->running) {
-                (*env)->CallVoidMethod(env, ctx->listener_ref, ctx->mid_on_frame, (jint)FMT_MJPEG, (jint)out_len);
+                (*env)->CallVoidMethod(
+                    env, ctx->listener_ref, ctx->mid_on_frame,
+                    (jint)ctx->stream_id, (jint)FMT_MJPEG, (jint)out_len
+                );
                 if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
             }
         } else {
@@ -306,7 +330,10 @@ static void *uvc_deliver_thread(void *arg) {
                                          ctx->format_type == FMT_UYVY ? 1 : 0);
                 }
                 if (ctx->running) {
-                    (*env)->CallVoidMethod(env, ctx->listener_ref, ctx->mid_on_frame, (jint)ctx->format_type, (jint)rgba_bytes);
+                    (*env)->CallVoidMethod(
+                        env, ctx->listener_ref, ctx->mid_on_frame,
+                        (jint)ctx->stream_id, (jint)ctx->format_type, (jint)rgba_bytes
+                    );
                     if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
                 }
             }
@@ -417,11 +444,11 @@ static void *uvc_stream_thread(void *arg) {
             if (errno == EINTR || errno == EAGAIN) continue;
             if (!ctx->running) break;
             err_streak++;
-            if (errno == ENODEV || errno == ESHUTDOWN || errno == EBADF || err_streak > 30) {
+            if (errno == ENODEV || errno == ESHUTDOWN || errno == EBADF || err_streak > 80) {
                 disconnected = 1;
                 break;
             }
-            usleep(1000);
+            usleep(1500);
             continue;
         }
         err_streak = 0;
@@ -431,6 +458,8 @@ static void *uvc_stream_thread(void *arg) {
             if (urb->status == 0 && urb->actual_length > 0) {
                 process_uvc_packet(ctx, (const uint8_t *)urb->buffer, urb->actual_length,
                                    &frame_len, &last_fid, &frame_err, max_expected);
+            } else if (urb->status != 0) {
+                frame_err = 1;
             }
         } else {
             uint8_t *base = (uint8_t *)urb->buffer;
@@ -442,6 +471,9 @@ static void *uvc_stream_thread(void *arg) {
                 if (status == 0 && act_len > 0) {
                     process_uvc_packet(ctx, base + offset, act_len,
                                        &frame_len, &last_fid, &frame_err, max_expected);
+                } else if (status != 0 && act_len > 0) {
+                    /* Paket terkena gangguan sesaat kabel OTG -> buang frame ini agar tidak belang */
+                    frame_err = 1;
                 }
                 urb->iso_frame_desc[i].status = 0;
                 urb->iso_frame_desc[i].actual_length = 0;
@@ -467,7 +499,7 @@ static void *uvc_stream_thread(void *arg) {
         pthread_mutex_lock(&ctx->frame_mtx);
         pthread_cond_broadcast(&ctx->frame_cond);
         pthread_mutex_unlock(&ctx->frame_mtx);
-        (*env)->CallVoidMethod(env, ctx->listener_ref, ctx->mid_on_disconnected);
+        (*env)->CallVoidMethod(env, ctx->listener_ref, ctx->mid_on_disconnected, (jint)ctx->stream_id);
         if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
     }
 
@@ -618,7 +650,7 @@ Java_com_mikroskopcam_app_UvcNative_nativeControlTransfer(
 JNIEXPORT jint JNICALL
 Java_com_mikroskopcam_app_UvcNative_nativeStartStream(
     JNIEnv *env, jclass clazz,
-    jint fd, jint vsIntf, jint altSetting, jint epAddr, jint maxPacketSize,
+    jint streamId, jint fd, jint vsIntf, jint altSetting, jint epAddr, jint maxPacketSize,
     jboolean isBulk, jint formatType, jint width, jint height,
     jobject outBuffer, jobject listener
 ) {
@@ -658,6 +690,7 @@ Java_com_mikroskopcam_app_UvcNative_nativeStartStream(
     ctx->sync_inited = 1;
 
     (*env)->GetJavaVM(env, &ctx->jvm);
+    ctx->stream_id = (int)streamId;
     ctx->fd = fd;
     ctx->vs_intf = vsIntf;
     ctx->is_bulk = isBulk ? 1 : 0;
@@ -677,15 +710,15 @@ Java_com_mikroskopcam_app_UvcNative_nativeStartStream(
     }
 
     jclass cls = (*env)->GetObjectClass(env, listener);
-    ctx->mid_on_frame = (*env)->GetMethodID(env, cls, "onNativeFrame", "(II)V");
-    ctx->mid_on_disconnected = (*env)->GetMethodID(env, cls, "onNativeDisconnected", "()V");
+    ctx->mid_on_frame = (*env)->GetMethodID(env, cls, "onNativeFrame", "(III)V");
+    ctx->mid_on_disconnected = (*env)->GetMethodID(env, cls, "onNativeDisconnected", "(I)V");
     ctx->listener_ref = (*env)->NewGlobalRef(env, listener);
     ctx->out_buf_ref = (*env)->NewGlobalRef(env, outBuffer);
 
     int pkt_size = maxPacketSize > 0 ? maxPacketSize : 1024;
     if (pkt_size > 3072) pkt_size = 3072;
     int pkts_per_urb = MAX_URB_BYTES / pkt_size;
-    if (pkts_per_urb < 2) pkts_per_urb = 2;
+    if (pkts_per_urb < 4) pkts_per_urb = 4;
     if (pkts_per_urb > 32) pkts_per_urb = 32;
 
     ctx->num_urbs = ctx->is_bulk ? NUM_BULK_URBS : NUM_ISO_URBS;
@@ -752,8 +785,8 @@ Java_com_mikroskopcam_app_UvcNative_nativeStartStream(
     ctx->thread_started = 1;
     g_ctx = ctx;
     pthread_mutex_unlock(&g_lock);
-    LOGI("UVC 30fps stream started: %dx%d fmt=%d alt=%d ep=0x%02X pkt=%d urbs=%d",
-         width, height, formatType, altSetting, epAddr, pkt_size, submitted_ok);
+    LOGI("UVC stream #%d started: %dx%d fmt=%d alt=%d ep=0x%02X pkt=%d urbs=%d",
+         (int)streamId, width, height, formatType, altSetting, epAddr, pkt_size, submitted_ok);
     return 0;
 }
 
@@ -766,4 +799,86 @@ Java_com_mikroskopcam_app_UvcNative_nativeStopStream(JNIEnv *env, jclass clazz) 
         g_ctx = NULL;
     }
     pthread_mutex_unlock(&g_lock);
+}
+
+/*
+ * Fast 3x3 Edge-Coring Unsharp Mask untuk mempertegas kaki IC, pad BGA, dan jalur PCB
+ * tanpa membesarkan bintik noise pada area bayangan/meja.
+ */
+JNIEXPORT void JNICALL
+Java_com_mikroskopcam_app_UvcNative_nativeSharpenBitmap(
+    JNIEnv *env, jclass clazz, jobject bitmap, jint strength
+) {
+    (void)clazz;
+    if (bitmap == NULL || strength <= 0) return;
+
+    AndroidBitmapInfo info;
+    if (AndroidBitmap_getInfo(env, bitmap, &info) != ANDROID_BITMAP_RESULT_SUCCESS) return;
+    if (info.format != ANDROID_BITMAP_FORMAT_RGBA_8888) return;
+    if (info.width < 8 || info.height < 8) return;
+
+    void *pixels = NULL;
+    if (AndroidBitmap_lockPixels(env, bitmap, &pixels) != ANDROID_BITMAP_RESULT_SUCCESS || pixels == NULL) {
+        return;
+    }
+
+    int gain = (int)strength;
+    if (gain > 100) gain = 100;
+    /* Skala penguatan 0..192 (128 = 0.5x Laplacian) */
+    int k = (gain * 180) / 100;
+    size_t stride = info.stride;
+    size_t row_bytes = (size_t)info.width * 4;
+    size_t need_cap = row_bytes * 2;
+
+    pthread_mutex_lock(&g_sharpen_mtx);
+    if (g_sharpen_cap < need_cap) {
+        uint8_t *nb = (uint8_t *)realloc(g_sharpen_buf, need_cap);
+        if (nb != NULL) {
+            g_sharpen_buf = nb;
+            g_sharpen_cap = need_cap;
+        }
+    }
+
+    if (g_sharpen_buf != NULL && g_sharpen_cap >= need_cap) {
+        uint8_t *base = (uint8_t *)pixels;
+        uint8_t *prev = g_sharpen_buf;
+        uint8_t *curr = g_sharpen_buf + row_bytes;
+
+        memcpy(prev, base, row_bytes);
+        int w_lim = (int)info.width - 1;
+        int h_lim = (int)info.height - 1;
+
+        for (int y = 1; y < h_lim; y++) {
+            uint8_t *dst_row = base + (size_t)y * stride;
+            const uint8_t *next_row = base + (size_t)(y + 1) * stride;
+            memcpy(curr, dst_row, row_bytes);
+
+            for (int x = 1; x < w_lim; x++) {
+                int idx = x * 4;
+                int c_r = curr[idx];
+                int c_g = curr[idx + 1];
+                int c_b = curr[idx + 2];
+
+                /* Hitung tepi berdasarkan kanal Hijau (luminansi paling bersih pada sensor Bayer CMOS) */
+                int lap_g = (c_g << 2) - prev[idx + 1] - next_row[idx + 1] - curr[idx - 3] - curr[idx + 5];
+                int abs_lap = lap_g < 0 ? -lap_g : lap_g;
+
+                /* Deadband noise coring: abaikan bintik noise kecil (< 20), pertegas tepi nyata kaki IC */
+                if (abs_lap > 20) {
+                    int boost = (lap_g * k) >> 8;
+                    if (boost > 48) boost = 48;
+                    if (boost < -48) boost = -48;
+                    dst_row[idx]     = clamp_u8(c_r + boost);
+                    dst_row[idx + 1] = clamp_u8(c_g + boost);
+                    dst_row[idx + 2] = clamp_u8(c_b + boost);
+                }
+            }
+
+            uint8_t *swap = prev;
+            prev = curr;
+            curr = swap;
+        }
+    }
+    pthread_mutex_unlock(&g_sharpen_mtx);
+    AndroidBitmap_unlockPixels(env, bitmap);
 }

@@ -6,68 +6,101 @@
     android:layout_height="match_parent"
     android:background="#000000">
 
-    <!-- 100% Full-Screen Live Camera (Internal HP Fallback) -->
+    <!-- ==================== LAYER 1: RUANG LIVE KAMERA (100% BERSIH PENUH) ==================== -->
+
+    <!-- Kamera Internal HP (hanya aktif di MODE_HP) -->
     <TextureView
         android:id="@+id/cameraPreview"
         android:layout_width="match_parent"
-        android:layout_height="match_parent" />
+        android:layout_height="match_parent"
+        android:visibility="gone" />
 
-    <!-- 100% Full-Screen Live USB UVC Camera (Webcam Laptop Mugen / Mikroskop USB) -->
+    <!-- Kamera Mikroskop USB UVC (hanya aktif di MODE_USB) -->
     <TextureView
         android:id="@+id/uvcPreview"
         android:layout_width="match_parent"
         android:layout_height="match_parent"
         android:visibility="gone" />
 
-    <!-- Transparent Full-Screen Gesture Surface -->
+    <!-- Permukaan Gestur Layar Penuh (Cubit 2 Jari Zoom & Ketuk/Geser Fokus) -->
     <View
         android:id="@+id/touchOverlay"
         android:layout_width="match_parent"
-        android:layout_height="match_parent" />
+        android:layout_height="match_parent"
+        android:visibility="gone" />
 
-    <!-- Optional Crosshair Overlay -->
+    <!-- Garis Bantu / Crosshair Opsional -->
     <com.mikroskopcam.app.CrosshairOverlayView
         android:id="@+id/crosshairView"
         android:layout_width="match_parent"
         android:layout_height="match_parent"
         android:visibility="gone" />
 
-    <!-- Top HUD Bar (FULL TRANSPARAN — TULISAN SAJA TANPA BACKGROUND) -->
-    <TextView
-        android:id="@+id/hudText"
+    <!-- Status Bar Instrumen Atas (100% Transparan Tanpa Kotak Background — Kiri: Kamera & FPS, Kanan: Zoom & Daya) -->
+    <LinearLayout
+        android:id="@+id/hudBarContainer"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:layout_gravity="top|start"
+        android:layout_gravity="top"
+        android:orientation="horizontal"
+        android:gravity="center_vertical"
         android:paddingStart="10dp"
-        android:paddingTop="8dp"
+        android:paddingTop="7dp"
         android:paddingEnd="10dp"
-        android:fontFamily="monospace"
-        android:textSize="11sp"
-        android:textStyle="bold"
-        android:textColor="#F8FAFC"
-        android:shadowColor="#F0000000"
-        android:shadowDx="0"
-        android:shadowDy="1"
-        android:shadowRadius="5"
-        android:text="USB:OFF │ Motor:--V │ HP:--V --mA --°C --%" />
+        android:visibility="gone">
 
-    <!-- Temporary Gesture Indicator -->
+        <TextView
+            android:id="@+id/hudLeftText"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:fontFamily="monospace"
+            android:textSize="11sp"
+            android:textStyle="bold"
+            android:textColor="#F8FAFC"
+            android:shadowColor="#F0000000"
+            android:shadowDx="0"
+            android:shadowDy="1"
+            android:shadowRadius="5"
+            android:singleLine="true"
+            android:ellipsize="end"
+            android:text="● USB -- │ -- FPS" />
+
+        <TextView
+            android:id="@+id/hudRightText"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="8dp"
+            android:fontFamily="monospace"
+            android:textSize="10.5sp"
+            android:textStyle="bold"
+            android:textColor="#E2E8F0"
+            android:shadowColor="#F0000000"
+            android:shadowDx="0"
+            android:shadowDy="1"
+            android:shadowRadius="5"
+            android:singleLine="true"
+            android:text="1.0x │ --V --%" />
+    </LinearLayout>
+
+    <!-- Indikator Status / Aksi Halus di Bawah HUD Atas (Tidak Menutupi Objek Tengah) -->
     <TextView
-        android:id="@+id/gestureToast"
+        android:id="@+id/statusNoticeText"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
-        android:layout_gravity="center"
+        android:layout_gravity="top|center_horizontal"
+        android:layout_marginTop="28dp"
         android:fontFamily="monospace"
-        android:textSize="15sp"
+        android:textSize="12sp"
         android:textStyle="bold"
-        android:textColor="#FFFFFF"
+        android:textColor="#E0F2FE"
         android:shadowColor="#F0000000"
         android:shadowDx="0"
         android:shadowDy="1"
-        android:shadowRadius="7"
+        android:shadowRadius="6"
         android:visibility="gone" />
 
-    <!-- Tap-to-Focus Reticle -->
+    <!-- Bidikan Tap-to-Focus -->
     <LinearLayout
         android:id="@+id/focusReticleContainer"
         android:layout_width="wrap_content"
@@ -98,14 +131,16 @@
             android:text="AF" />
     </LinearLayout>
 
-    <!-- Bottom-left Text-Only Active Badges -->
+    <!-- Lencana Teks Transparan Kiri Bawah (REC / LOCK / FREEZE) -->
     <LinearLayout
+        android:id="@+id/bottomBadgesRow"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:layout_gravity="bottom|start"
         android:layout_marginStart="12dp"
         android:layout_marginBottom="10dp"
-        android:orientation="horizontal">
+        android:orientation="horizontal"
+        android:visibility="gone">
 
         <TextView
             android:id="@+id/badgeRec"
@@ -155,33 +190,137 @@
             android:visibility="gone" />
     </LinearLayout>
 
-    <!-- Left Sleek Pull-Tab (Panel 2 Bar Volume Zoom) -->
+    <!-- ==================== LAYER 2: LAYAR SCANNING RADAR MIKROSKOP USB ==================== -->
+    <ScrollView
+        android:id="@+id/usbScannerOverlay"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:background="#F5060A12"
+        android:fillViewport="true"
+        android:visibility="gone">
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:gravity="center"
+            android:orientation="vertical"
+            android:padding="24dp">
+
+            <com.mikroskopcam.app.UsbScannerRadarView
+                android:id="@+id/usbRadarView"
+                android:layout_width="148dp"
+                android:layout_height="148dp"
+                android:layout_marginBottom="18dp" />
+
+            <TextView
+                android:id="@+id/txtUsbScanTitle"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:gravity="center"
+                android:letterSpacing="0.08"
+                android:text="MEMINDAI PORT USB OTG..."
+                android:textColor="#E0F2FE"
+                android:textSize="14sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/txtUsbScanSub"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="6dp"
+                android:gravity="center"
+                android:maxWidth="360dp"
+                android:text="Silakan hubungkan konektor OTG Mikroskop USB ke HP Anda"
+                android:textColor="#94A3B8"
+                android:textSize="12sp" />
+
+            <TextView
+                android:id="@+id/txtUsbScanStep"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="12dp"
+                android:background="@drawable/bg_pill_status"
+                android:fontFamily="monospace"
+                android:paddingStart="14dp"
+                android:paddingTop="6dp"
+                android:paddingEnd="14dp"
+                android:paddingBottom="6dp"
+                android:text="[USB-UVC] Menunggu sinyal D+ / D-..."
+                android:textColor="#38BDF8"
+                android:textSize="10.5sp"
+                android:textStyle="bold" />
+
+            <LinearLayout
+                android:layout_width="wrap_content"
+                android:layout_height="40dp"
+                android:layout_marginTop="22dp"
+                android:orientation="horizontal">
+
+                <TextView
+                    android:id="@+id/btnUsbRescanNow"
+                    android:layout_width="wrap_content"
+                    android:layout_height="match_parent"
+                    android:layout_marginEnd="8dp"
+                    android:background="@drawable/bg_tile_active"
+                    android:clickable="true"
+                    android:focusable="true"
+                    android:gravity="center"
+                    android:paddingStart="16dp"
+                    android:paddingEnd="16dp"
+                    android:text="PINDAI ULANG"
+                    android:textColor="#E0F2FE"
+                    android:textSize="11sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/btnUsbBackHub"
+                    android:layout_width="wrap_content"
+                    android:layout_height="match_parent"
+                    android:background="@drawable/bg_tile"
+                    android:clickable="true"
+                    android:focusable="true"
+                    android:gravity="center"
+                    android:paddingStart="16dp"
+                    android:paddingEnd="16dp"
+                    android:text="◄ MENU AWAL"
+                    android:textColor="#CBD5E1"
+                    android:textSize="11sp"
+                    android:textStyle="bold" />
+            </LinearLayout>
+        </LinearLayout>
+    </ScrollView>
+
+    <!-- ==================== TAB TARIK SIDEBAR KIRI & KANAN ==================== -->
+
+    <!-- Tab Kiri: Khusus Hardware & Optik USB (Hanya muncul di MODE_USB) -->
     <FrameLayout
-        android:id="@+id/leftZoomTab"
+        android:id="@+id/leftUsbTab"
         android:layout_width="22dp"
-        android:layout_height="64dp"
+        android:layout_height="68dp"
         android:layout_gravity="start|center_vertical"
         android:background="@drawable/bg_left_tab"
         android:clickable="true"
-        android:focusable="true">
+        android:focusable="true"
+        android:visibility="gone">
 
         <ImageView
             android:layout_width="15dp"
             android:layout_height="15dp"
             android:layout_gravity="center"
             app:srcCompat="@drawable/ic_chevron_right"
-            android:contentDescription="Buka Panel Zoom" />
+            android:contentDescription="Panel USB" />
     </FrameLayout>
 
-    <!-- Single Sleek Side Pull-Tab (Right) -->
+    <!-- Tab Kanan: Alat Kerja & Tampilan -->
     <FrameLayout
         android:id="@+id/sideTab"
         android:layout_width="22dp"
-        android:layout_height="64dp"
+        android:layout_height="68dp"
         android:layout_gravity="end|center_vertical"
         android:background="@drawable/bg_side_tab"
         android:clickable="true"
-        android:focusable="true">
+        android:focusable="true"
+        android:visibility="gone">
 
         <ImageView
             android:layout_width="15dp"
@@ -191,86 +330,524 @@
             android:contentDescription="Buka Panel" />
     </FrameLayout>
 
-    <!-- Sidebar Backdrop -->
+    <!-- Latar Gelap Tipis Saat Sidebar Dibuka -->
     <View
         android:id="@+id/sidebarBackdrop"
         android:layout_width="match_parent"
         android:layout_height="match_parent"
-        android:background="#38000000"
+        android:background="#40000000"
         android:visibility="gone" />
 
-    <!-- Left Floating Dual Vertical Volume Zoom Panel (USB + HP) -->
-    <LinearLayout
-        android:id="@+id/leftZoomPanel"
-        android:layout_width="124dp"
-        android:layout_height="wrap_content"
-        android:layout_gravity="start|center_vertical"
+    <!-- ==================== LAYER 3: SIDEBAR KIRI (KHUSUS HARDWARE USB & LENSA USB) ==================== -->
+    <ScrollView
+        android:id="@+id/leftUsbSidebar"
+        android:layout_width="252dp"
+        android:layout_height="match_parent"
+        android:layout_gravity="start"
         android:layout_marginStart="10dp"
+        android:layout_marginTop="10dp"
+        android:layout_marginBottom="10dp"
         android:background="@drawable/bg_sidebar_glass"
-        android:orientation="vertical"
-        android:padding="10dp"
+        android:clipToPadding="false"
+        android:padding="11dp"
+        android:scrollbars="none"
         android:visibility="gone">
 
         <LinearLayout
             android:layout_width="match_parent"
-            android:layout_height="26dp"
-            android:gravity="center_vertical"
-            android:orientation="horizontal"
-            android:layout_marginBottom="8dp">
+            android:layout_height="wrap_content"
+            android:orientation="vertical">
 
-            <TextView
-                android:layout_width="0dp"
+            <!-- Header Sidebar Kiri -->
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="30dp"
+                android:layout_marginBottom="8dp"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+
+                <View
+                    android:id="@+id/usbCamDot"
+                    android:layout_width="8dp"
+                    android:layout_height="8dp"
+                    android:background="@drawable/bg_dot_online" />
+
+                <TextView
+                    android:id="@+id/txtUsbDeviceTitle"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="8dp"
+                    android:layout_weight="1"
+                    android:letterSpacing="0.06"
+                    android:singleLine="true"
+                    android:ellipsize="end"
+                    android:text="HARDWARE USB"
+                    android:textColor="#E0F2FE"
+                    android:textSize="11sp"
+                    android:textStyle="bold" />
+
+                <FrameLayout
+                    android:id="@+id/btnCloseLeftUsb"
+                    android:layout_width="28dp"
+                    android:layout_height="28dp"
+                    android:background="@drawable/bg_tile"
+                    android:clickable="true"
+                    android:focusable="true">
+
+                    <ImageView
+                        android:layout_width="13dp"
+                        android:layout_height="13dp"
+                        android:layout_gravity="center"
+                        app:srcCompat="@drawable/ic_close"
+                        android:contentDescription="Tutup" />
+                </FrameLayout>
+            </LinearLayout>
+
+            <!-- Bagian 1: Resolusi & Format Asli Kamera USB -->
+            <LinearLayout
+                android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_weight="1"
-                android:text="ZOOM"
-                android:textSize="11sp"
-                android:textStyle="bold"
-                android:letterSpacing="0.08"
-                android:textColor="#E2E8F0" />
-
-            <FrameLayout
-                android:id="@+id/btnCloseLeftZoom"
-                android:layout_width="24dp"
-                android:layout_height="24dp"
+                android:layout_marginBottom="8dp"
                 android:background="@drawable/bg_tile"
-                android:clickable="true"
-                android:focusable="true">
+                android:orientation="vertical"
+                android:padding="8dp">
 
-                <ImageView
-                    android:layout_width="12dp"
-                    android:layout_height="12dp"
-                    android:layout_gravity="center"
-                    app:srcCompat="@drawable/ic_close"
-                    android:contentDescription="Tutup Zoom" />
-            </FrameLayout>
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginBottom="6dp"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal">
+
+                    <TextView
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:text="RESOLUSI ASLI CHIP"
+                        android:textColor="#7DD3FC"
+                        android:textSize="9.5sp"
+                        android:textStyle="bold" />
+
+                    <TextView
+                        android:id="@+id/btnRescanUvcSidebar"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:clickable="true"
+                        android:focusable="true"
+                        android:paddingStart="6dp"
+                        android:paddingEnd="4dp"
+                        android:text="SCAN ULANG"
+                        android:textColor="#38BDF8"
+                        android:textSize="9.5sp"
+                        android:textStyle="bold" />
+                </LinearLayout>
+
+                <TextView
+                    android:id="@+id/txtActiveUvcSpec"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginBottom="6dp"
+                    android:fontFamily="monospace"
+                    android:text="Aktif: Menunggu stream..."
+                    android:textColor="#CBD5E1"
+                    android:textSize="10sp" />
+
+                <LinearLayout
+                    android:id="@+id/modeListContainer"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="vertical" />
+            </LinearLayout>
+
+            <!-- Bagian 2: ISP Pro Ketajaman & Anti-Silau Timah -->
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginBottom="8dp"
+                android:background="@drawable/bg_tile"
+                android:orientation="vertical"
+                android:padding="8dp">
+
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginBottom="6dp"
+                    android:text="KETAJAMAN &amp; ISP KAMERA"
+                    android:textColor="#7DD3FC"
+                    android:textSize="9.5sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/btnAntiGlare"
+                    android:layout_width="match_parent"
+                    android:layout_height="32dp"
+                    android:layout_marginBottom="7dp"
+                    android:background="@drawable/bg_tile_active"
+                    android:clickable="true"
+                    android:focusable="true"
+                    android:gravity="center"
+                    android:text="ANTI-DELAY &amp; ANTI-SILAU: ON"
+                    android:textColor="#E0F2FE"
+                    android:textSize="10sp"
+                    android:textStyle="bold" />
+
+                <!-- Slider Ketajaman IC -->
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal">
+
+                    <TextView
+                        android:layout_width="54dp"
+                        android:layout_height="wrap_content"
+                        android:text="Tajam"
+                        android:textColor="#CBD5E1"
+                        android:textSize="10sp"
+                        android:textStyle="bold" />
+
+                    <SeekBar
+                        android:id="@+id/seekSharpness"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:max="100"
+                        android:progress="65" />
+
+                    <TextView
+                        android:id="@+id/valSharpness"
+                        android:layout_width="34dp"
+                        android:layout_height="wrap_content"
+                        android:fontFamily="monospace"
+                        android:gravity="end"
+                        android:text="65%"
+                        android:textColor="#E2E8F0"
+                        android:textSize="10sp" />
+                </LinearLayout>
+
+                <!-- Slider Kontras -->
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="3dp"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal">
+
+                    <TextView
+                        android:layout_width="54dp"
+                        android:layout_height="wrap_content"
+                        android:text="Kontras"
+                        android:textColor="#CBD5E1"
+                        android:textSize="10sp"
+                        android:textStyle="bold" />
+
+                    <SeekBar
+                        android:id="@+id/seekContrast"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:max="100"
+                        android:progress="58" />
+
+                    <TextView
+                        android:id="@+id/valContrast"
+                        android:layout_width="34dp"
+                        android:layout_height="wrap_content"
+                        android:fontFamily="monospace"
+                        android:gravity="end"
+                        android:text="108%"
+                        android:textColor="#E2E8F0"
+                        android:textSize="10sp" />
+                </LinearLayout>
+
+                <!-- Slider Cahaya USB -->
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="3dp"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal">
+
+                    <TextView
+                        android:layout_width="54dp"
+                        android:layout_height="wrap_content"
+                        android:text="Cahaya"
+                        android:textColor="#CBD5E1"
+                        android:textSize="10sp"
+                        android:textStyle="bold" />
+
+                    <SeekBar
+                        android:id="@+id/seekUsbExposure"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:max="100"
+                        android:progress="45" />
+
+                    <TextView
+                        android:id="@+id/valUsbExposure"
+                        android:layout_width="34dp"
+                        android:layout_height="wrap_content"
+                        android:fontFamily="monospace"
+                        android:gravity="end"
+                        android:text="95%"
+                        android:textColor="#E2E8F0"
+                        android:textSize="10sp" />
+                </LinearLayout>
+
+                <TextView
+                    android:id="@+id/btnResetIsp"
+                    android:layout_width="match_parent"
+                    android:layout_height="28dp"
+                    android:layout_marginTop="6dp"
+                    android:background="@drawable/bg_seg_container"
+                    android:clickable="true"
+                    android:focusable="true"
+                    android:gravity="center"
+                    android:text="RESET GAMBAR DEFAULT"
+                    android:textColor="#94A3B8"
+                    android:textSize="9.5sp"
+                    android:textStyle="bold" />
+            </LinearLayout>
+
+            <!-- Bagian 3: Kontrol Lensa & Arah USB (Nano OTG / Hub) — Dapat Dilipat Rapi -->
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:background="@drawable/bg_tile"
+                android:orientation="vertical"
+                android:padding="8dp">
+
+                <LinearLayout
+                    android:id="@+id/btnToggleNanoUsbSection"
+                    android:layout_width="match_parent"
+                    android:layout_height="26dp"
+                    android:clickable="true"
+                    android:focusable="true"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal">
+
+                    <View
+                        android:id="@+id/usbNanoDotLeft"
+                        android:layout_width="7dp"
+                        android:layout_height="7dp"
+                        android:background="@drawable/bg_dot_offline" />
+
+                    <TextView
+                        android:id="@+id/txtNanoSectionHeader"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_marginStart="6dp"
+                        android:layout_weight="1"
+                        android:text="MOTOR &amp; ARAH LENSA USB ▾"
+                        android:textColor="#CBD5E1"
+                        android:textSize="9.5sp"
+                        android:textStyle="bold" />
+                </LinearLayout>
+
+                <LinearLayout
+                    android:id="@+id/nanoUsbControlsBody"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp"
+                    android:orientation="vertical"
+                    android:visibility="gone">
+
+                    <!-- Tombol [ - ] ZOOM LENSA [ + ] -->
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="34dp"
+                        android:layout_marginBottom="5dp"
+                        android:background="@drawable/bg_seg_container"
+                        android:gravity="center_vertical"
+                        android:orientation="horizontal">
+
+                        <FrameLayout
+                            android:id="@+id/btnZoomOut"
+                            android:layout_width="38dp"
+                            android:layout_height="match_parent"
+                            android:clickable="true"
+                            android:focusable="true">
+                            <ImageView
+                                android:layout_width="14dp"
+                                android:layout_height="14dp"
+                                android:layout_gravity="center"
+                                app:srcCompat="@drawable/ic_minus"
+                                android:contentDescription="Zoom -" />
+                        </FrameLayout>
+
+                        <TextView
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_weight="1"
+                            android:gravity="center"
+                            android:text="ZOOM LENSA"
+                            android:textColor="#CBD5E1"
+                            android:textSize="10sp"
+                            android:textStyle="bold" />
+
+                        <FrameLayout
+                            android:id="@+id/btnZoomIn"
+                            android:layout_width="38dp"
+                            android:layout_height="match_parent"
+                            android:clickable="true"
+                            android:focusable="true">
+                            <ImageView
+                                android:layout_width="14dp"
+                                android:layout_height="14dp"
+                                android:layout_gravity="center"
+                                app:srcCompat="@drawable/ic_plus"
+                                android:contentDescription="Zoom +" />
+                        </FrameLayout>
+                    </LinearLayout>
+
+                    <!-- Tombol [ - ] FOKUS LENSA [ + ] -->
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="34dp"
+                        android:layout_marginBottom="5dp"
+                        android:background="@drawable/bg_seg_container"
+                        android:gravity="center_vertical"
+                        android:orientation="horizontal">
+
+                        <FrameLayout
+                            android:id="@+id/btnFocusMin"
+                            android:layout_width="38dp"
+                            android:layout_height="match_parent"
+                            android:clickable="true"
+                            android:focusable="true">
+                            <ImageView
+                                android:layout_width="14dp"
+                                android:layout_height="14dp"
+                                android:layout_gravity="center"
+                                app:srcCompat="@drawable/ic_minus"
+                                android:contentDescription="Fokus -" />
+                        </FrameLayout>
+
+                        <TextView
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_weight="1"
+                            android:gravity="center"
+                            android:text="FOKUS LENSA"
+                            android:textColor="#CBD5E1"
+                            android:textSize="10sp"
+                            android:textStyle="bold" />
+
+                        <FrameLayout
+                            android:id="@+id/btnFocusPlus"
+                            android:layout_width="38dp"
+                            android:layout_height="match_parent"
+                            android:clickable="true"
+                            android:focusable="true">
+                            <ImageView
+                                android:layout_width="14dp"
+                                android:layout_height="14dp"
+                                android:layout_gravity="center"
+                                app:srcCompat="@drawable/ic_plus"
+                                android:contentDescription="Fokus +" />
+                        </FrameLayout>
+                    </LinearLayout>
+
+                    <!-- Auto Fokus USB -->
+                    <LinearLayout
+                        android:id="@+id/btnAfNow"
+                        android:layout_width="match_parent"
+                        android:layout_height="32dp"
+                        android:layout_marginBottom="6dp"
+                        android:background="@drawable/bg_af_btn"
+                        android:clickable="true"
+                        android:focusable="true"
+                        android:gravity="center"
+                        android:orientation="horizontal">
+
+                        <ImageView
+                            android:layout_width="14dp"
+                            android:layout_height="14dp"
+                            android:layout_marginEnd="5dp"
+                            app:srcCompat="@drawable/ic_af"
+                            android:contentDescription="AF" />
+
+                        <TextView
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:text="AUTO FOKUS USB"
+                            android:textColor="#7DD3FC"
+                            android:textSize="10sp"
+                            android:textStyle="bold" />
+                    </LinearLayout>
+
+                    <!-- Baris Arah & Stop Motor -->
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="34dp"
+                        android:orientation="horizontal">
+
+                        <LinearLayout
+                            android:id="@+id/btnInvert"
+                            android:layout_width="0dp"
+                            android:layout_height="match_parent"
+                            android:layout_marginEnd="3dp"
+                            android:layout_weight="1"
+                            android:background="@drawable/bg_seg_container"
+                            android:clickable="true"
+                            android:focusable="true"
+                            android:gravity="center"
+                            android:orientation="horizontal">
+
+                            <ImageView
+                                android:layout_width="13dp"
+                                android:layout_height="13dp"
+                                android:layout_marginEnd="4dp"
+                                app:srcCompat="@drawable/ic_invert"
+                                android:contentDescription="Arah" />
+
+                            <TextView
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:text="Balik Arah"
+                                android:textColor="#CBD5E1"
+                                android:textSize="9.5sp"
+                                android:textStyle="bold" />
+                        </LinearLayout>
+
+                        <LinearLayout
+                            android:id="@+id/btnStop"
+                            android:layout_width="0dp"
+                            android:layout_height="match_parent"
+                            android:layout_marginStart="3dp"
+                            android:layout_weight="1"
+                            android:background="@drawable/bg_tile_danger"
+                            android:clickable="true"
+                            android:focusable="true"
+                            android:gravity="center"
+                            android:orientation="horizontal">
+
+                            <ImageView
+                                android:layout_width="13dp"
+                                android:layout_height="13dp"
+                                android:layout_marginEnd="4dp"
+                                app:srcCompat="@drawable/ic_stop"
+                                android:contentDescription="Stop" />
+
+                            <TextView
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:text="STOP 0mA"
+                                android:textColor="#FDA4AF"
+                                android:textSize="9.5sp"
+                                android:textStyle="bold" />
+                        </LinearLayout>
+                    </LinearLayout>
+                </LinearLayout>
+            </LinearLayout>
         </LinearLayout>
+    </ScrollView>
 
-        <!-- 2 Batang Volume Vertikal Berjejer: USB & HP -->
-        <LinearLayout
-            android:layout_width="match_parent"
-            android:layout_height="210dp"
-            android:orientation="horizontal">
-
-            <com.mikroskopcam.app.VerticalVolumeBarView
-                android:id="@+id/barZoomUsb"
-                android:layout_width="0dp"
-                android:layout_height="match_parent"
-                android:layout_weight="1"
-                android:layout_marginEnd="4dp" />
-
-            <com.mikroskopcam.app.VerticalVolumeBarView
-                android:id="@+id/barZoomHp"
-                android:layout_width="0dp"
-                android:layout_height="match_parent"
-                android:layout_weight="1"
-                android:layout_marginStart="4dp" />
-        </LinearLayout>
-    </LinearLayout>
-
-    <!-- Pro Floating Frosted Sidebar Panel -->
+    <!-- ==================== LAYER 4: SIDEBAR KANAN (REKAM, ZOOM LAYAR & ALAT TAMPILAN — BEBAS DOBEL) ==================== -->
     <ScrollView
         android:id="@+id/sidebarPanel"
-        android:layout_width="238dp"
+        android:layout_width="244dp"
         android:layout_height="match_parent"
         android:layout_gravity="end"
         android:layout_marginTop="10dp"
@@ -287,30 +864,24 @@
             android:layout_height="wrap_content"
             android:orientation="vertical">
 
-            <!-- Header -->
+            <!-- Header Sidebar Kanan -->
             <LinearLayout
                 android:layout_width="match_parent"
-                android:layout_height="32dp"
+                android:layout_height="30dp"
+                android:layout_marginBottom="8dp"
                 android:gravity="center_vertical"
-                android:orientation="horizontal"
-                android:layout_marginBottom="8dp">
-
-                <View
-                    android:id="@+id/usbStatusDot"
-                    android:layout_width="8dp"
-                    android:layout_height="8dp"
-                    android:background="@drawable/bg_dot_offline" />
+                android:orientation="horizontal">
 
                 <TextView
+                    android:id="@+id/txtRightSidebarTitle"
                     android:layout_width="0dp"
                     android:layout_height="wrap_content"
                     android:layout_weight="1"
-                    android:layout_marginStart="8dp"
-                    android:text="KONTROL"
-                    android:textSize="11.5sp"
-                    android:textStyle="bold"
-                    android:letterSpacing="0.08"
-                    android:textColor="#E2E8F0" />
+                    android:letterSpacing="0.07"
+                    android:text="ALAT MIKROSKOP"
+                    android:textColor="#E2E8F0"
+                    android:textSize="11sp"
+                    android:textStyle="bold" />
 
                 <FrameLayout
                     android:id="@+id/btnCloseSidebar"
@@ -321,659 +892,1149 @@
                     android:focusable="true">
 
                     <ImageView
-                        android:layout_width="14dp"
-                        android:layout_height="14dp"
+                        android:layout_width="13dp"
+                        android:layout_height="13dp"
                         android:layout_gravity="center"
                         app:srcCompat="@drawable/ic_close"
                         android:contentDescription="Tutup" />
                 </FrameLayout>
             </LinearLayout>
 
-            <!-- Camera Source Segmented Bar (UVC USB | Kamera HP) -->
-            <LinearLayout
-                android:layout_width="match_parent"
-                android:layout_height="34dp"
-                android:background="@drawable/bg_seg_container"
-                android:padding="3dp"
-                android:orientation="horizontal"
-                android:layout_marginBottom="7dp">
-
-                <TextView
-                    android:id="@+id/btnSrcUvc"
-                    android:layout_width="0dp"
-                    android:layout_height="match_parent"
-                    android:layout_weight="1"
-                    android:gravity="center"
-                    android:text="UVC USB"
-                    android:textSize="10.5sp"
-                    android:textStyle="bold"
-                    android:textColor="#94A3B8"
-                    android:clickable="true"
-                    android:focusable="true" />
-
-                <TextView
-                    android:id="@+id/btnSrcHp"
-                    android:layout_width="0dp"
-                    android:layout_height="match_parent"
-                    android:layout_weight="1"
-                    android:gravity="center"
-                    android:background="@drawable/bg_seg_active"
-                    android:text="Kamera HP"
-                    android:textSize="10.5sp"
-                    android:textStyle="bold"
-                    android:textColor="#E0F2FE"
-                    android:clickable="true"
-                    android:focusable="true" />
-            </LinearLayout>
-
-            <!-- Stepper: ZOOM -->
-            <LinearLayout
-                android:layout_width="match_parent"
-                android:layout_height="36dp"
-                android:background="@drawable/bg_tile"
-                android:orientation="horizontal"
-                android:gravity="center_vertical"
-                android:layout_marginBottom="6dp">
-
-                <FrameLayout
-                    android:id="@+id/btnZoomOut"
-                    android:layout_width="40dp"
-                    android:layout_height="match_parent"
-                    android:clickable="true"
-                    android:focusable="true">
-                    <ImageView
-                        android:layout_width="15dp"
-                        android:layout_height="15dp"
-                        android:layout_gravity="center"
-                        app:srcCompat="@drawable/ic_minus"
-                        android:contentDescription="Zoom Out" />
-                </FrameLayout>
-
-                <LinearLayout
-                    android:layout_width="0dp"
-                    android:layout_height="match_parent"
-                    android:layout_weight="1"
-                    android:gravity="center"
-                    android:orientation="horizontal">
-                    <ImageView
-                        android:layout_width="13dp"
-                        android:layout_height="13dp"
-                        android:layout_marginEnd="5dp"
-                        app:srcCompat="@drawable/ic_zoom"
-                        android:contentDescription="Zoom" />
-                    <TextView
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:text="ZOOM"
-                        android:textSize="11sp"
-                        android:textStyle="bold"
-                        android:textColor="#CBD5E1" />
-                </LinearLayout>
-
-                <FrameLayout
-                    android:id="@+id/btnZoomIn"
-                    android:layout_width="40dp"
-                    android:layout_height="match_parent"
-                    android:clickable="true"
-                    android:focusable="true">
-                    <ImageView
-                        android:layout_width="15dp"
-                        android:layout_height="15dp"
-                        android:layout_gravity="center"
-                        app:srcCompat="@drawable/ic_plus"
-                        android:contentDescription="Zoom In" />
-                </FrameLayout>
-            </LinearLayout>
-
-            <!-- Stepper: FOKUS -->
-            <LinearLayout
-                android:layout_width="match_parent"
-                android:layout_height="36dp"
-                android:background="@drawable/bg_tile"
-                android:orientation="horizontal"
-                android:gravity="center_vertical"
-                android:layout_marginBottom="6dp">
-
-                <FrameLayout
-                    android:id="@+id/btnFocusMin"
-                    android:layout_width="40dp"
-                    android:layout_height="match_parent"
-                    android:clickable="true"
-                    android:focusable="true">
-                    <ImageView
-                        android:layout_width="15dp"
-                        android:layout_height="15dp"
-                        android:layout_gravity="center"
-                        app:srcCompat="@drawable/ic_minus"
-                        android:contentDescription="Fokus -" />
-                </FrameLayout>
-
-                <LinearLayout
-                    android:layout_width="0dp"
-                    android:layout_height="match_parent"
-                    android:layout_weight="1"
-                    android:gravity="center"
-                    android:orientation="horizontal">
-                    <ImageView
-                        android:layout_width="13dp"
-                        android:layout_height="13dp"
-                        android:layout_marginEnd="5dp"
-                        app:srcCompat="@drawable/ic_focus"
-                        android:contentDescription="Fokus" />
-                    <TextView
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:text="FOKUS"
-                        android:textSize="11sp"
-                        android:textStyle="bold"
-                        android:textColor="#CBD5E1" />
-                </LinearLayout>
-
-                <FrameLayout
-                    android:id="@+id/btnFocusPlus"
-                    android:layout_width="40dp"
-                    android:layout_height="match_parent"
-                    android:clickable="true"
-                    android:focusable="true">
-                    <ImageView
-                        android:layout_width="15dp"
-                        android:layout_height="15dp"
-                        android:layout_gravity="center"
-                        app:srcCompat="@drawable/ic_plus"
-                        android:contentDescription="Fokus +" />
-                </FrameLayout>
-            </LinearLayout>
-
-            <!-- AUTO FOKUS Button -->
-            <LinearLayout
-                android:id="@+id/btnAfNow"
-                android:layout_width="match_parent"
-                android:layout_height="36dp"
-                android:background="@drawable/bg_af_btn"
-                android:gravity="center"
-                android:orientation="horizontal"
-                android:clickable="true"
-                android:focusable="true"
-                android:layout_marginBottom="6dp">
-                <ImageView
-                    android:layout_width="15dp"
-                    android:layout_height="15dp"
-                    android:layout_marginEnd="6dp"
-                    app:srcCompat="@drawable/ic_af"
-                    android:contentDescription="Auto Fokus" />
-                <TextView
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:text="AUTO FOKUS"
-                    android:textSize="11sp"
-                    android:textStyle="bold"
-                    android:letterSpacing="0.06"
-                    android:textColor="#7DD3FC" />
-            </LinearLayout>
-
-            <!-- FOTO & REKAM Row -->
+            <!-- Baris FOTO & REKAM -->
             <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="38dp"
-                android:orientation="horizontal"
-                android:layout_marginBottom="9dp">
+                android:layout_marginBottom="8dp"
+                android:orientation="horizontal">
 
                 <LinearLayout
                     android:id="@+id/btnSnap"
                     android:layout_width="0dp"
                     android:layout_height="match_parent"
-                    android:layout_weight="1"
                     android:layout_marginEnd="3dp"
+                    android:layout_weight="1"
                     android:background="@drawable/bg_tile"
-                    android:gravity="center"
-                    android:orientation="horizontal"
                     android:clickable="true"
-                    android:focusable="true">
+                    android:focusable="true"
+                    android:gravity="center"
+                    android:orientation="horizontal">
+
                     <ImageView
                         android:layout_width="15dp"
                         android:layout_height="15dp"
                         android:layout_marginEnd="5dp"
                         app:srcCompat="@drawable/ic_camera"
                         android:contentDescription="Foto" />
+
                     <TextView
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
                         android:text="FOTO"
+                        android:textColor="#F1F5F9"
                         android:textSize="11sp"
-                        android:textStyle="bold"
-                        android:textColor="#F1F5F9" />
+                        android:textStyle="bold" />
                 </LinearLayout>
 
                 <LinearLayout
                     android:id="@+id/btnRec"
                     android:layout_width="0dp"
                     android:layout_height="match_parent"
-                    android:layout_weight="1"
                     android:layout_marginStart="3dp"
+                    android:layout_weight="1"
                     android:background="@drawable/bg_tile"
-                    android:gravity="center"
-                    android:orientation="horizontal"
                     android:clickable="true"
-                    android:focusable="true">
+                    android:focusable="true"
+                    android:gravity="center"
+                    android:orientation="horizontal">
+
                     <ImageView
                         android:layout_width="15dp"
                         android:layout_height="15dp"
                         android:layout_marginEnd="5dp"
                         app:srcCompat="@drawable/ic_record"
                         android:contentDescription="Rekam" />
+
                     <TextView
                         android:id="@+id/txtRecBtn"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
                         android:text="REKAM"
+                        android:textColor="#F1F5F9"
                         android:textSize="11sp"
-                        android:textStyle="bold"
-                        android:textColor="#F1F5F9" />
+                        android:textStyle="bold" />
                 </LinearLayout>
             </LinearLayout>
 
-            <!-- Compact Sliders Card -->
+            <!-- Kontrol Perbesaran Layar Jelas: [ - ]  1.0x  [ + ]  [ 1x ] (Bukan Bar Volume!) -->
             <LinearLayout
                 android:layout_width="match_parent"
+                android:layout_height="38dp"
+                android:layout_marginBottom="8dp"
+                android:background="@drawable/bg_tile"
+                android:gravity="center_vertical"
+                android:orientation="horizontal"
+                android:paddingEnd="4dp">
+
+                <FrameLayout
+                    android:id="@+id/btnScreenZoomOut"
+                    android:layout_width="38dp"
+                    android:layout_height="match_parent"
+                    android:clickable="true"
+                    android:focusable="true">
+
+                    <ImageView
+                        android:layout_width="15dp"
+                        android:layout_height="15dp"
+                        android:layout_gravity="center"
+                        app:srcCompat="@drawable/ic_minus"
+                        android:contentDescription="Zoom -" />
+                </FrameLayout>
+
+                <LinearLayout
+                    android:layout_width="0dp"
+                    android:layout_height="match_parent"
+                    android:layout_weight="1"
+                    android:gravity="center"
+                    android:orientation="horizontal">
+
+                    <ImageView
+                        android:layout_width="13dp"
+                        android:layout_height="13dp"
+                        android:layout_marginEnd="4dp"
+                        app:srcCompat="@drawable/ic_zoom"
+                        android:contentDescription="Zoom" />
+
+                    <TextView
+                        android:id="@+id/txtScreenZoomVal"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:fontFamily="monospace"
+                        android:text="ZOOM 1.0x"
+                        android:textColor="#E0F2FE"
+                        android:textSize="10.5sp"
+                        android:textStyle="bold" />
+                </LinearLayout>
+
+                <FrameLayout
+                    android:id="@+id/btnScreenZoomIn"
+                    android:layout_width="38dp"
+                    android:layout_height="match_parent"
+                    android:clickable="true"
+                    android:focusable="true">
+
+                    <ImageView
+                        android:layout_width="15dp"
+                        android:layout_height="15dp"
+                        android:layout_gravity="center"
+                        app:srcCompat="@drawable/ic_plus"
+                        android:contentDescription="Zoom +" />
+                </FrameLayout>
+
+                <TextView
+                    android:id="@+id/btnScreenZoomReset"
+                    android:layout_width="30dp"
+                    android:layout_height="28dp"
+                    android:background="@drawable/bg_seg_container"
+                    android:clickable="true"
+                    android:focusable="true"
+                    android:gravity="center"
+                    android:text="1x"
+                    android:textColor="#94A3B8"
+                    android:textSize="10sp"
+                    android:textStyle="bold" />
+            </LinearLayout>
+
+            <!-- ==================== GRUP KHUSUS MODE KAMERA HP (SEMBUNYI DI MODE USB!) ==================== -->
+            <LinearLayout
+                android:id="@+id/hpExclusiveGroup"
+                android:layout_width="match_parent"
                 android:layout_height="wrap_content"
+                android:layout_marginBottom="8dp"
                 android:background="@drawable/bg_tile"
                 android:orientation="vertical"
                 android:padding="8dp"
-                android:layout_marginBottom="9dp">
+                android:visibility="gone">
 
-                <!-- Speed Zoom -->
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginBottom="6dp"
+                    android:text="OPTIK &amp; SENTER KAMERA HP"
+                    android:textColor="#6EE7B7"
+                    android:textSize="9.5sp"
+                    android:textStyle="bold" />
+
+                <!-- Lampu Senter / Flash HP -->
+                <TextView
+                    android:id="@+id/btnHpTorch"
+                    android:layout_width="match_parent"
+                    android:layout_height="34dp"
+                    android:layout_marginBottom="6dp"
+                    android:background="@drawable/bg_seg_container"
+                    android:clickable="true"
+                    android:focusable="true"
+                    android:gravity="center"
+                    android:text="LAMPU SENTER HP: MATI"
+                    android:textColor="#E2E8F0"
+                    android:textSize="10.5sp"
+                    android:textStyle="bold" />
+
+                <!-- Fokus Manual Makro HP [ - ] / [ + ] -->
                 <LinearLayout
                     android:layout_width="match_parent"
-                    android:layout_height="26dp"
+                    android:layout_height="34dp"
+                    android:layout_marginBottom="5dp"
+                    android:background="@drawable/bg_seg_container"
                     android:gravity="center_vertical"
                     android:orientation="horizontal">
-                    <ImageView
-                        android:layout_width="14dp"
-                        android:layout_height="14dp"
-                        app:srcCompat="@drawable/ic_zoom"
-                        android:contentDescription="Speed Zoom" />
-                    <SeekBar
-                        android:id="@+id/seekSpeedZoom"
+
+                    <FrameLayout
+                        android:id="@+id/btnHpFocusMin"
+                        android:layout_width="38dp"
+                        android:layout_height="match_parent"
+                        android:clickable="true"
+                        android:focusable="true">
+                        <ImageView
+                            android:layout_width="14dp"
+                            android:layout_height="14dp"
+                            android:layout_gravity="center"
+                            app:srcCompat="@drawable/ic_minus"
+                            android:contentDescription="Fokus HP -" />
+                    </FrameLayout>
+
+                    <TextView
+                        android:id="@+id/txtHpFocusMode"
                         android:layout_width="0dp"
                         android:layout_height="wrap_content"
                         android:layout_weight="1"
-                        android:max="99"
-                        android:progress="54" />
-                    <TextView
-                        android:id="@+id/valSpeedZoom"
-                        android:layout_width="32dp"
-                        android:layout_height="wrap_content"
-                        android:gravity="end"
                         android:fontFamily="monospace"
-                        android:textSize="10sp"
+                        android:gravity="center"
+                        android:text="FOKUS: AUTO"
                         android:textColor="#CBD5E1"
-                        android:text="55%" />
+                        android:textSize="10sp"
+                        android:textStyle="bold" />
+
+                    <FrameLayout
+                        android:id="@+id/btnHpFocusPlus"
+                        android:layout_width="38dp"
+                        android:layout_height="match_parent"
+                        android:clickable="true"
+                        android:focusable="true">
+                        <ImageView
+                            android:layout_width="14dp"
+                            android:layout_height="14dp"
+                            android:layout_gravity="center"
+                            app:srcCompat="@drawable/ic_plus"
+                            android:contentDescription="Fokus HP +" />
+                    </FrameLayout>
                 </LinearLayout>
 
-                <!-- Speed Focus -->
+                <TextView
+                    android:id="@+id/btnHpAfCenter"
+                    android:layout_width="match_parent"
+                    android:layout_height="32dp"
+                    android:layout_marginBottom="6dp"
+                    android:background="@drawable/bg_af_btn"
+                    android:clickable="true"
+                    android:focusable="true"
+                    android:gravity="center"
+                    android:text="KUNCI AUTO FOKUS TENGAH"
+                    android:textColor="#7DD3FC"
+                    android:textSize="10sp"
+                    android:textStyle="bold" />
+
+                <!-- Slider Cahaya Kamera HP -->
                 <LinearLayout
                     android:layout_width="match_parent"
-                    android:layout_height="26dp"
+                    android:layout_height="wrap_content"
                     android:gravity="center_vertical"
                     android:orientation="horizontal">
+
                     <ImageView
                         android:layout_width="14dp"
                         android:layout_height="14dp"
-                        app:srcCompat="@drawable/ic_focus"
-                        android:contentDescription="Speed Fokus" />
-                    <SeekBar
-                        android:id="@+id/seekSpeedFocus"
-                        android:layout_width="0dp"
-                        android:layout_height="wrap_content"
-                        android:layout_weight="1"
-                        android:max="99"
-                        android:progress="44" />
-                    <TextView
-                        android:id="@+id/valSpeedFocus"
-                        android:layout_width="32dp"
-                        android:layout_height="wrap_content"
-                        android:gravity="end"
-                        android:fontFamily="monospace"
-                        android:textSize="10sp"
-                        android:textColor="#CBD5E1"
-                        android:text="45%" />
-                </LinearLayout>
-
-                <!-- Exposure -->
-                <LinearLayout
-                    android:layout_width="match_parent"
-                    android:layout_height="26dp"
-                    android:gravity="center_vertical"
-                    android:orientation="horizontal">
-                    <ImageView
-                        android:layout_width="14dp"
-                        android:layout_height="14dp"
+                        android:layout_marginEnd="4dp"
                         app:srcCompat="@drawable/ic_sun"
-                        android:contentDescription="Exposure" />
+                        android:contentDescription="Cahaya HP" />
+
                     <SeekBar
-                        android:id="@+id/seekExposure"
+                        android:id="@+id/seekHpExposure"
                         android:layout_width="0dp"
                         android:layout_height="wrap_content"
                         android:layout_weight="1"
-                        android:max="110"
+                        android:max="100"
                         android:progress="50" />
+
                     <TextView
-                        android:id="@+id/valExposure"
-                        android:layout_width="32dp"
+                        android:id="@+id/valHpExposure"
+                        android:layout_width="34dp"
                         android:layout_height="wrap_content"
-                        android:gravity="end"
                         android:fontFamily="monospace"
-                        android:textSize="10sp"
+                        android:gravity="end"
+                        android:text="100%"
                         android:textColor="#CBD5E1"
-                        android:text="100%" />
+                        android:textSize="10sp" />
                 </LinearLayout>
             </LinearLayout>
 
-            <!-- Drive Mode Segmented Bar -->
+            <!-- Baris Tile 1: Rasio (Utuh/Penuh) | Putar 90° | Mirror -->
             <LinearLayout
                 android:layout_width="match_parent"
-                android:layout_height="34dp"
-                android:background="@drawable/bg_seg_container"
-                android:padding="3dp"
-                android:orientation="horizontal"
-                android:layout_marginBottom="7dp">
-
-                <TextView
-                    android:id="@+id/btnMode0"
-                    android:layout_width="0dp"
-                    android:layout_height="match_parent"
-                    android:layout_weight="1"
-                    android:gravity="center"
-                    android:text="Hemat"
-                    android:textSize="10.5sp"
-                    android:textStyle="bold"
-                    android:textColor="#94A3B8"
-                    android:clickable="true"
-                    android:focusable="true" />
-
-                <TextView
-                    android:id="@+id/btnMode1"
-                    android:layout_width="0dp"
-                    android:layout_height="match_parent"
-                    android:layout_weight="1"
-                    android:gravity="center"
-                    android:background="@drawable/bg_seg_active"
-                    android:text="Halus"
-                    android:textSize="10.5sp"
-                    android:textStyle="bold"
-                    android:textColor="#E0F2FE"
-                    android:clickable="true"
-                    android:focusable="true" />
-
-                <TextView
-                    android:id="@+id/btnMode2"
-                    android:layout_width="0dp"
-                    android:layout_height="match_parent"
-                    android:layout_weight="1"
-                    android:gravity="center"
-                    android:text="Kuat"
-                    android:textSize="10.5sp"
-                    android:textStyle="bold"
-                    android:textColor="#94A3B8"
-                    android:clickable="true"
-                    android:focusable="true" />
-            </LinearLayout>
-
-            <!-- Orientation Segmented Bar (Auto / P / L) -->
-            <LinearLayout
-                android:layout_width="match_parent"
-                android:layout_height="34dp"
-                android:background="@drawable/bg_seg_container"
-                android:padding="3dp"
-                android:orientation="horizontal"
-                android:layout_marginBottom="9dp">
+                android:layout_height="50dp"
+                android:layout_marginBottom="6dp"
+                android:orientation="horizontal">
 
                 <LinearLayout
-                    android:id="@+id/btnOrientAuto"
+                    android:id="@+id/btnFitFill"
                     android:layout_width="0dp"
                     android:layout_height="match_parent"
-                    android:layout_weight="1"
-                    android:background="@drawable/bg_seg_active"
-                    android:gravity="center"
-                    android:orientation="horizontal"
-                    android:clickable="true"
-                    android:focusable="true">
-                    <ImageView
-                        android:layout_width="13dp"
-                        android:layout_height="13dp"
-                        android:layout_marginEnd="3dp"
-                        app:srcCompat="@drawable/ic_orient_auto"
-                        android:contentDescription="Auto" />
-                    <TextView
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:text="Auto"
-                        android:textSize="10.5sp"
-                        android:textStyle="bold"
-                        android:textColor="#E0F2FE" />
-                </LinearLayout>
-
-                <LinearLayout
-                    android:id="@+id/btnOrientP"
-                    android:layout_width="0dp"
-                    android:layout_height="match_parent"
-                    android:layout_weight="1"
-                    android:gravity="center"
-                    android:orientation="horizontal"
-                    android:clickable="true"
-                    android:focusable="true">
-                    <ImageView
-                        android:layout_width="13dp"
-                        android:layout_height="13dp"
-                        android:layout_marginEnd="3dp"
-                        app:srcCompat="@drawable/ic_orient_p"
-                        android:contentDescription="Portrait" />
-                    <TextView
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:text="P"
-                        android:textSize="10.5sp"
-                        android:textStyle="bold"
-                        android:textColor="#94A3B8" />
-                </LinearLayout>
-
-                <LinearLayout
-                    android:id="@+id/btnOrientL"
-                    android:layout_width="0dp"
-                    android:layout_height="match_parent"
-                    android:layout_weight="1"
-                    android:gravity="center"
-                    android:orientation="horizontal"
-                    android:clickable="true"
-                    android:focusable="true">
-                    <ImageView
-                        android:layout_width="13dp"
-                        android:layout_height="13dp"
-                        android:layout_marginEnd="3dp"
-                        app:srcCompat="@drawable/ic_orient_l"
-                        android:contentDescription="Landscape" />
-                    <TextView
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:text="L"
-                        android:textSize="10.5sp"
-                        android:textStyle="bold"
-                        android:textColor="#94A3B8" />
-                </LinearLayout>
-            </LinearLayout>
-
-            <!-- Tile Row 1: Kunci | Freeze | Putar -->
-            <LinearLayout
-                android:layout_width="match_parent"
-                android:layout_height="52dp"
-                android:orientation="horizontal"
-                android:layout_marginBottom="6dp">
-
-                <LinearLayout
-                    android:id="@+id/btnLock"
-                    android:layout_width="0dp"
-                    android:layout_height="match_parent"
-                    android:layout_weight="1"
                     android:layout_marginEnd="3dp"
-                    android:background="@drawable/bg_tile"
-                    android:gravity="center"
-                    android:orientation="vertical"
-                    android:clickable="true"
-                    android:focusable="true">
-                    <ImageView android:layout_width="17dp" android:layout_height="17dp" app:srcCompat="@drawable/ic_lock" android:contentDescription="Kunci" />
-                    <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginTop="3dp" android:text="Kunci" android:textSize="9.5sp" android:textStyle="bold" android:textColor="#CBD5E1" />
-                </LinearLayout>
-
-                <LinearLayout
-                    android:id="@+id/btnFreeze"
-                    android:layout_width="0dp"
-                    android:layout_height="match_parent"
                     android:layout_weight="1"
-                    android:layout_marginStart="3dp"
-                    android:layout_marginEnd="3dp"
-                    android:background="@drawable/bg_tile"
-                    android:gravity="center"
-                    android:orientation="vertical"
+                    android:background="@drawable/bg_tile_active"
                     android:clickable="true"
-                    android:focusable="true">
-                    <ImageView android:layout_width="17dp" android:layout_height="17dp" app:srcCompat="@drawable/ic_freeze" android:contentDescription="Freeze" />
-                    <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginTop="3dp" android:text="Freeze" android:textSize="9.5sp" android:textStyle="bold" android:textColor="#CBD5E1" />
+                    android:focusable="true"
+                    android:gravity="center"
+                    android:orientation="vertical">
+
+                    <TextView
+                        android:id="@+id/txtFitFillMain"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:fontFamily="monospace"
+                        android:text="1:1"
+                        android:textColor="#E0F2FE"
+                        android:textSize="11sp"
+                        android:textStyle="bold" />
+
+                    <TextView
+                        android:id="@+id/txtFitFillSub"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="2dp"
+                        android:text="Utuh"
+                        android:textColor="#CBD5E1"
+                        android:textSize="9.5sp"
+                        android:textStyle="bold" />
                 </LinearLayout>
 
                 <LinearLayout
                     android:id="@+id/btnRotate"
                     android:layout_width="0dp"
                     android:layout_height="match_parent"
-                    android:layout_weight="1"
                     android:layout_marginStart="3dp"
+                    android:layout_marginEnd="3dp"
+                    android:layout_weight="1"
                     android:background="@drawable/bg_tile"
-                    android:gravity="center"
-                    android:orientation="vertical"
                     android:clickable="true"
-                    android:focusable="true">
-                    <ImageView android:layout_width="17dp" android:layout_height="17dp" app:srcCompat="@drawable/ic_rotate" android:contentDescription="Putar" />
-                    <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginTop="3dp" android:text="Putar" android:textSize="9.5sp" android:textStyle="bold" android:textColor="#CBD5E1" />
-                </LinearLayout>
-            </LinearLayout>
+                    android:focusable="true"
+                    android:gravity="center"
+                    android:orientation="vertical">
 
-            <!-- Tile Row 2: Mirror | Grid | HUD -->
-            <LinearLayout
-                android:layout_width="match_parent"
-                android:layout_height="52dp"
-                android:orientation="horizontal"
-                android:layout_marginBottom="6dp">
+                    <ImageView
+                        android:layout_width="17dp"
+                        android:layout_height="17dp"
+                        app:srcCompat="@drawable/ic_rotate"
+                        android:contentDescription="Putar" />
+
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="3dp"
+                        android:text="Putar"
+                        android:textColor="#CBD5E1"
+                        android:textSize="9.5sp"
+                        android:textStyle="bold" />
+                </LinearLayout>
 
                 <LinearLayout
                     android:id="@+id/btnMirror"
                     android:layout_width="0dp"
                     android:layout_height="match_parent"
+                    android:layout_marginStart="3dp"
                     android:layout_weight="1"
-                    android:layout_marginEnd="3dp"
                     android:background="@drawable/bg_tile"
-                    android:gravity="center"
-                    android:orientation="vertical"
                     android:clickable="true"
-                    android:focusable="true">
-                    <ImageView android:layout_width="17dp" android:layout_height="17dp" app:srcCompat="@drawable/ic_mirror" android:contentDescription="Mirror" />
-                    <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginTop="3dp" android:text="Mirror" android:textSize="9.5sp" android:textStyle="bold" android:textColor="#CBD5E1" />
+                    android:focusable="true"
+                    android:gravity="center"
+                    android:orientation="vertical">
+
+                    <ImageView
+                        android:layout_width="17dp"
+                        android:layout_height="17dp"
+                        app:srcCompat="@drawable/ic_mirror"
+                        android:contentDescription="Mirror" />
+
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="3dp"
+                        android:text="Mirror"
+                        android:textColor="#CBD5E1"
+                        android:textSize="9.5sp"
+                        android:textStyle="bold" />
+                </LinearLayout>
+            </LinearLayout>
+
+            <!-- Baris Tile 2: Freeze | Grid | Kunci -->
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="50dp"
+                android:layout_marginBottom="6dp"
+                android:orientation="horizontal">
+
+                <LinearLayout
+                    android:id="@+id/btnFreeze"
+                    android:layout_width="0dp"
+                    android:layout_height="match_parent"
+                    android:layout_marginEnd="3dp"
+                    android:layout_weight="1"
+                    android:background="@drawable/bg_tile"
+                    android:clickable="true"
+                    android:focusable="true"
+                    android:gravity="center"
+                    android:orientation="vertical">
+
+                    <ImageView
+                        android:layout_width="17dp"
+                        android:layout_height="17dp"
+                        app:srcCompat="@drawable/ic_freeze"
+                        android:contentDescription="Freeze" />
+
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="3dp"
+                        android:text="Freeze"
+                        android:textColor="#CBD5E1"
+                        android:textSize="9.5sp"
+                        android:textStyle="bold" />
                 </LinearLayout>
 
                 <LinearLayout
                     android:id="@+id/btnGrid"
                     android:layout_width="0dp"
                     android:layout_height="match_parent"
-                    android:layout_weight="1"
                     android:layout_marginStart="3dp"
                     android:layout_marginEnd="3dp"
+                    android:layout_weight="1"
                     android:background="@drawable/bg_tile"
-                    android:gravity="center"
-                    android:orientation="vertical"
                     android:clickable="true"
-                    android:focusable="true">
-                    <ImageView android:layout_width="17dp" android:layout_height="17dp" app:srcCompat="@drawable/ic_grid" android:contentDescription="Grid" />
-                    <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginTop="3dp" android:text="Grid" android:textSize="9.5sp" android:textStyle="bold" android:textColor="#CBD5E1" />
+                    android:focusable="true"
+                    android:gravity="center"
+                    android:orientation="vertical">
+
+                    <ImageView
+                        android:layout_width="17dp"
+                        android:layout_height="17dp"
+                        app:srcCompat="@drawable/ic_grid"
+                        android:contentDescription="Grid" />
+
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="3dp"
+                        android:text="Grid"
+                        android:textColor="#CBD5E1"
+                        android:textSize="9.5sp"
+                        android:textStyle="bold" />
                 </LinearLayout>
 
                 <LinearLayout
-                    android:id="@+id/btnHud"
+                    android:id="@+id/btnLock"
                     android:layout_width="0dp"
                     android:layout_height="match_parent"
-                    android:layout_weight="1"
                     android:layout_marginStart="3dp"
-                    android:background="@drawable/bg_tile_active"
-                    android:gravity="center"
-                    android:orientation="vertical"
+                    android:layout_weight="1"
+                    android:background="@drawable/bg_tile"
                     android:clickable="true"
-                    android:focusable="true">
-                    <ImageView android:layout_width="17dp" android:layout_height="17dp" app:srcCompat="@drawable/ic_eye" android:contentDescription="HUD" />
-                    <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginTop="3dp" android:text="HUD" android:textSize="9.5sp" android:textStyle="bold" android:textColor="#E0F2FE" />
+                    android:focusable="true"
+                    android:gravity="center"
+                    android:orientation="vertical">
+
+                    <ImageView
+                        android:layout_width="17dp"
+                        android:layout_height="17dp"
+                        app:srcCompat="@drawable/ic_lock"
+                        android:contentDescription="Kunci" />
+
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="3dp"
+                        android:text="Kunci"
+                        android:textColor="#CBD5E1"
+                        android:textSize="9.5sp"
+                        android:textStyle="bold" />
                 </LinearLayout>
             </LinearLayout>
 
-            <!-- In-App Flash Firmware Arduino Nano V3 -->
+            <!-- Baris Orientasi Layar + HUD Toggle -->
             <LinearLayout
-                android:id="@+id/btnFlashNano"
                 android:layout_width="match_parent"
-                android:layout_height="36dp"
-                android:background="@drawable/bg_tile"
-                android:gravity="center"
-                android:orientation="horizontal"
-                android:clickable="true"
-                android:focusable="true"
-                android:layout_marginBottom="6dp">
-                <ImageView
-                    android:layout_width="15dp"
-                    android:layout_height="15dp"
-                    android:layout_marginEnd="6dp"
-                    app:srcCompat="@drawable/ic_flash"
-                    android:contentDescription="Flash Nano" />
-                <TextView
-                    android:id="@+id/txtFlashNano"
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:text="FLASH NANO (USB)"
-                    android:textSize="10.5sp"
-                    android:textStyle="bold"
-                    android:letterSpacing="0.05"
-                    android:textColor="#FDE047" />
+                android:layout_height="34dp"
+                android:layout_marginBottom="9dp"
+                android:orientation="horizontal">
+
+                <LinearLayout
+                    android:id="@+id/btnHud"
+                    android:layout_width="58dp"
+                    android:layout_height="match_parent"
+                    android:layout_marginEnd="5dp"
+                    android:background="@drawable/bg_tile_active"
+                    android:clickable="true"
+                    android:focusable="true"
+                    android:gravity="center"
+                    android:orientation="horizontal">
+
+                    <ImageView
+                        android:layout_width="13dp"
+                        android:layout_height="13dp"
+                        android:layout_marginEnd="3dp"
+                        app:srcCompat="@drawable/ic_eye"
+                        android:contentDescription="HUD" />
+
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="HUD"
+                        android:textColor="#E0F2FE"
+                        android:textSize="9.5sp"
+                        android:textStyle="bold" />
+                </LinearLayout>
+
+                <LinearLayout
+                    android:layout_width="0dp"
+                    android:layout_height="match_parent"
+                    android:layout_weight="1"
+                    android:background="@drawable/bg_seg_container"
+                    android:orientation="horizontal"
+                    android:padding="3dp">
+
+                    <TextView
+                        android:id="@+id/btnOrientAuto"
+                        android:layout_width="0dp"
+                        android:layout_height="match_parent"
+                        android:layout_weight="1"
+                        android:background="@drawable/bg_seg_active"
+                        android:clickable="true"
+                        android:focusable="true"
+                        android:gravity="center"
+                        android:text="Auto"
+                        android:textColor="#E0F2FE"
+                        android:textSize="10sp"
+                        android:textStyle="bold" />
+
+                    <TextView
+                        android:id="@+id/btnOrientP"
+                        android:layout_width="0dp"
+                        android:layout_height="match_parent"
+                        android:layout_weight="1"
+                        android:clickable="true"
+                        android:focusable="true"
+                        android:gravity="center"
+                        android:text="P"
+                        android:textColor="#94A3B8"
+                        android:textSize="10sp"
+                        android:textStyle="bold" />
+
+                    <TextView
+                        android:id="@+id/btnOrientL"
+                        android:layout_width="0dp"
+                        android:layout_height="match_parent"
+                        android:layout_weight="1"
+                        android:clickable="true"
+                        android:focusable="true"
+                        android:gravity="center"
+                        android:text="L"
+                        android:textColor="#94A3B8"
+                        android:textSize="10sp"
+                        android:textStyle="bold" />
+                </LinearLayout>
             </LinearLayout>
 
-            <!-- Bottom Row: Balik (1/3) | STOP (2/3) -->
+            <!-- Tombol Kembali ke Beranda Pilihan Mode -->
+            <TextView
+                android:id="@+id/btnRightBackHub"
+                android:layout_width="match_parent"
+                android:layout_height="38dp"
+                android:background="@drawable/bg_tile"
+                android:clickable="true"
+                android:focusable="true"
+                android:gravity="center"
+                android:letterSpacing="0.05"
+                android:text="◄ KEMBALI KE MENU AWAL"
+                android:textColor="#CBD5E1"
+                android:textSize="10.5sp"
+                android:textStyle="bold" />
+        </LinearLayout>
+    </ScrollView>
+
+    <!-- ==================== LAYER 5: RUANG TERMINAL FLASH ARDUINO (CLI SCRIPTING CONSOLE) ==================== -->
+    <LinearLayout
+        android:id="@+id/arduinoTerminalOverlay"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:background="#FF060A12"
+        android:orientation="vertical"
+        android:padding="12dp"
+        android:visibility="gone">
+
+        <!-- Bar Atas Terminal: Scanner Status Port Serial USB -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginBottom="8dp"
+            android:background="@drawable/bg_sidebar_glass"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
+            android:paddingStart="12dp"
+            android:paddingTop="8dp"
+            android:paddingEnd="10dp"
+            android:paddingBottom="8dp">
+
+            <View
+                android:id="@+id/termStatusDot"
+                android:layout_width="9dp"
+                android:layout_height="9dp"
+                android:background="@drawable/bg_dot_offline" />
+
+            <LinearLayout
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="9dp"
+                android:layout_weight="1"
+                android:orientation="vertical">
+
+                <TextView
+                    android:id="@+id/txtTermHeaderTitle"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:fontFamily="monospace"
+                    android:text="AVR-STK500v1 USB CONSOLE"
+                    android:textColor="#E2E8F0"
+                    android:textSize="11.5sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/txtTermPortStatus"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="1dp"
+                    android:fontFamily="monospace"
+                    android:text="MEMINDAI PORT OTG... Hubungkan Arduino Nano Type-C"
+                    android:textColor="#38BDF8"
+                    android:textSize="10sp" />
+            </LinearLayout>
+
+            <TextView
+                android:id="@+id/btnTermBackHub"
+                android:layout_width="wrap_content"
+                android:layout_height="32dp"
+                android:background="@drawable/bg_tile"
+                android:clickable="true"
+                android:focusable="true"
+                android:gravity="center"
+                android:paddingStart="12dp"
+                android:paddingEnd="12dp"
+                android:text="◄ MENU AWAL"
+                android:textColor="#CBD5E1"
+                android:textSize="10.5sp"
+                android:textStyle="bold" />
+        </LinearLayout>
+
+        <!-- Jendela Log Terminal Panjang (Bergulir Otomatis ke Bawah) -->
+        <ScrollView
+            android:id="@+id/termScrollView"
+            android:layout_width="match_parent"
+            android:layout_height="0dp"
+            android:layout_weight="1"
+            android:background="@drawable/bg_terminal_box"
+            android:fillViewport="true"
+            android:padding="12dp">
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical">
+
+                <TextView
+                    android:id="@+id/txtTerminalLog"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:fontFamily="monospace"
+                    android:lineSpacingMultiplier="1.22"
+                    android:textColor="#CBD5E1"
+                    android:textSize="11.5sp" />
+
+                <!-- Banner Besar Hasil Akhir Flash (Hijau Sukses / Merah Error) -->
+                <TextView
+                    android:id="@+id/txtTermResultBanner"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="12dp"
+                    android:background="@drawable/bg_banner_success"
+                    android:fontFamily="monospace"
+                    android:gravity="center"
+                    android:padding="14dp"
+                    android:text="✓ FLASH SUCCESS — ARDUINO NANO SIAP DIGUNAKAN"
+                    android:textColor="#4ADE80"
+                    android:textSize="14.5sp"
+                    android:textStyle="bold"
+                    android:visibility="gone" />
+            </LinearLayout>
+        </ScrollView>
+
+        <!-- Panel Bawah Terminal: Tombol Flash & Kalibrasi EEPROM Opsional -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:orientation="vertical">
+
             <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="42dp"
                 android:orientation="horizontal">
 
                 <LinearLayout
-                    android:id="@+id/btnInvert"
+                    android:id="@+id/btnRunFlashNano"
                     android:layout_width="0dp"
                     android:layout_height="match_parent"
-                    android:layout_weight="1"
-                    android:layout_marginEnd="3dp"
-                    android:background="@drawable/bg_tile"
-                    android:gravity="center"
-                    android:orientation="horizontal"
+                    android:layout_marginEnd="6dp"
+                    android:layout_weight="2"
+                    android:background="@drawable/bg_tile_active"
                     android:clickable="true"
-                    android:focusable="true">
-                    <ImageView android:layout_width="14dp" android:layout_height="14dp" android:layout_marginEnd="4dp" app:srcCompat="@drawable/ic_invert" android:contentDescription="Balik" />
-                    <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="Balik" android:textSize="10sp" android:textStyle="bold" android:textColor="#CBD5E1" />
+                    android:focusable="true"
+                    android:gravity="center"
+                    android:orientation="horizontal">
+
+                    <ImageView
+                        android:layout_width="15dp"
+                        android:layout_height="15dp"
+                        android:layout_marginEnd="6dp"
+                        app:srcCompat="@drawable/ic_flash"
+                        android:contentDescription="Flash" />
+
+                    <TextView
+                        android:id="@+id/txtRunFlashBtn"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:fontFamily="monospace"
+                        android:text="▶ MULAI FLASH (.HEX)"
+                        android:textColor="#E0F2FE"
+                        android:textSize="11.5sp"
+                        android:textStyle="bold" />
+                </LinearLayout>
+
+                <TextView
+                    android:id="@+id/btnTermProbeNow"
+                    android:layout_width="wrap_content"
+                    android:layout_height="match_parent"
+                    android:layout_marginEnd="6dp"
+                    android:background="@drawable/bg_tile"
+                    android:clickable="true"
+                    android:focusable="true"
+                    android:fontFamily="monospace"
+                    android:gravity="center"
+                    android:paddingStart="12dp"
+                    android:paddingEnd="12dp"
+                    android:text="SCAN PORT"
+                    android:textColor="#CBD5E1"
+                    android:textSize="10.5sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/btnToggleTermEeprom"
+                    android:layout_width="wrap_content"
+                    android:layout_height="match_parent"
+                    android:background="@drawable/bg_tile"
+                    android:clickable="true"
+                    android:focusable="true"
+                    android:fontFamily="monospace"
+                    android:gravity="center"
+                    android:paddingStart="12dp"
+                    android:paddingEnd="12dp"
+                    android:text="EEPROM ▾"
+                    android:textColor="#FDE047"
+                    android:textSize="10.5sp"
+                    android:textStyle="bold" />
+            </LinearLayout>
+
+            <!-- Panel Lipat Kalibrasi EEPROM Potensio & Motor Arduino -->
+            <LinearLayout
+                android:id="@+id/termEepromPanel"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="6dp"
+                android:background="@drawable/bg_sidebar_glass"
+                android:orientation="vertical"
+                android:padding="10dp"
+                android:visibility="gone">
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal">
+
+                    <TextView
+                        android:layout_width="76dp"
+                        android:layout_height="wrap_content"
+                        android:fontFamily="monospace"
+                        android:text="Speed Zoom"
+                        android:textColor="#CBD5E1"
+                        android:textSize="10sp" />
+
+                    <SeekBar
+                        android:id="@+id/seekSpeedZoom"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:max="99"
+                        android:progress="44" />
+
+                    <TextView
+                        android:id="@+id/valSpeedZoom"
+                        android:layout_width="36dp"
+                        android:layout_height="wrap_content"
+                        android:fontFamily="monospace"
+                        android:gravity="end"
+                        android:text="45%"
+                        android:textColor="#E2E8F0"
+                        android:textSize="10sp" />
                 </LinearLayout>
 
                 <LinearLayout
-                    android:id="@+id/btnStop"
-                    android:layout_width="0dp"
-                    android:layout_height="match_parent"
-                    android:layout_weight="2"
-                    android:layout_marginStart="3dp"
-                    android:background="@drawable/bg_tile_danger"
-                    android:gravity="center"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="3dp"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal">
+
+                    <TextView
+                        android:layout_width="76dp"
+                        android:layout_height="wrap_content"
+                        android:fontFamily="monospace"
+                        android:text="Speed Fokus"
+                        android:textColor="#CBD5E1"
+                        android:textSize="10sp" />
+
+                    <SeekBar
+                        android:id="@+id/seekSpeedFocus"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:max="99"
+                        android:progress="27" />
+
+                    <TextView
+                        android:id="@+id/valSpeedFocus"
+                        android:layout_width="36dp"
+                        android:layout_height="wrap_content"
+                        android:fontFamily="monospace"
+                        android:gravity="end"
+                        android:text="28%"
+                        android:textColor="#E2E8F0"
+                        android:textSize="10sp" />
+                </LinearLayout>
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="32dp"
+                    android:layout_marginTop="6dp"
+                    android:background="@drawable/bg_seg_container"
                     android:orientation="horizontal"
-                    android:clickable="true"
-                    android:focusable="true">
-                    <ImageView android:layout_width="15dp" android:layout_height="15dp" android:layout_marginEnd="6dp" app:srcCompat="@drawable/ic_stop" android:contentDescription="Stop" />
-                    <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="STOP" android:textSize="11sp" android:textStyle="bold" android:letterSpacing="0.08" android:textColor="#FDA4AF" />
+                    android:padding="3dp">
+
+                    <TextView
+                        android:id="@+id/btnMode0"
+                        android:layout_width="0dp"
+                        android:layout_height="match_parent"
+                        android:layout_weight="1"
+                        android:clickable="true"
+                        android:focusable="true"
+                        android:gravity="center"
+                        android:text="Hemat"
+                        android:textColor="#94A3B8"
+                        android:textSize="10sp"
+                        android:textStyle="bold" />
+
+                    <TextView
+                        android:id="@+id/btnMode1"
+                        android:layout_width="0dp"
+                        android:layout_height="match_parent"
+                        android:layout_weight="1"
+                        android:background="@drawable/bg_seg_active"
+                        android:clickable="true"
+                        android:focusable="true"
+                        android:gravity="center"
+                        android:text="Halus"
+                        android:textColor="#E0F2FE"
+                        android:textSize="10sp"
+                        android:textStyle="bold" />
+
+                    <TextView
+                        android:id="@+id/btnMode2"
+                        android:layout_width="0dp"
+                        android:layout_height="match_parent"
+                        android:layout_weight="1"
+                        android:clickable="true"
+                        android:focusable="true"
+                        android:gravity="center"
+                        android:text="Kuat"
+                        android:textColor="#94A3B8"
+                        android:textSize="10sp"
+                        android:textStyle="bold" />
                 </LinearLayout>
             </LinearLayout>
+        </LinearLayout>
+    </LinearLayout>
+
+    <!-- ==================== LAYER 6: BERANDA AWAL PILIH MODE (3 RUANG TERPISAH MURNI) ==================== -->
+    <ScrollView
+        android:id="@+id/homeHubOverlay"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:background="#FF070B14"
+        android:fillViewport="true"
+        android:visibility="visible">
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:gravity="center"
+            android:orientation="vertical"
+            android:paddingStart="20dp"
+            android:paddingTop="22dp"
+            android:paddingEnd="20dp"
+            android:paddingBottom="22dp">
+
+            <!-- Header Beranda -->
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginBottom="16dp"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+
+                <LinearLayout
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:orientation="vertical">
+
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:letterSpacing="0.1"
+                        android:text="MIKROSKOPCAM"
+                        android:textColor="#F8FAFC"
+                        android:textSize="18sp"
+                        android:textStyle="bold" />
+
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="2dp"
+                        android:text="Pilih mode kerja terpisah sesuai perangkat Anda"
+                        android:textColor="#94A3B8"
+                        android:textSize="11.5sp" />
+                </LinearLayout>
+
+                <TextView
+                    android:id="@+id/txtHubBattery"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:background="@drawable/bg_pill_status"
+                    android:fontFamily="monospace"
+                    android:paddingStart="10dp"
+                    android:paddingTop="5dp"
+                    android:paddingEnd="10dp"
+                    android:paddingBottom="5dp"
+                    android:text="--V • --%"
+                    android:textColor="#CBD5E1"
+                    android:textSize="10.5sp"
+                    android:textStyle="bold" />
+            </LinearLayout>
+
+            <!-- KARTU 1: MIKROSKOP USB (UVC) -->
+            <LinearLayout
+                android:id="@+id/cardModeUsb"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginBottom="12dp"
+                android:background="@drawable/bg_hub_card_usb"
+                android:clickable="true"
+                android:focusable="true"
+                android:orientation="vertical"
+                android:padding="16dp">
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal">
+
+                    <ImageView
+                        android:layout_width="20dp"
+                        android:layout_height="20dp"
+                        android:layout_marginEnd="8dp"
+                        app:srcCompat="@drawable/ic_focus"
+                        android:contentDescription="USB" />
+
+                    <TextView
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:letterSpacing="0.05"
+                        android:text="MIKROSKOP USB (UVC)"
+                        android:textColor="#E0F2FE"
+                        android:textSize="14sp"
+                        android:textStyle="bold" />
+
+                    <TextView
+                        android:id="@+id/txtHubUsbBadge"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:background="@drawable/bg_pill_status"
+                        android:fontFamily="monospace"
+                        android:paddingStart="9dp"
+                        android:paddingTop="3dp"
+                        android:paddingEnd="9dp"
+                        android:paddingBottom="3dp"
+                        android:text="○ SIAGA OTG"
+                        android:textColor="#7DD3FC"
+                        android:textSize="10sp"
+                        android:textStyle="bold" />
+                </LinearLayout>
+
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="7dp"
+                    android:text="Ruang khusus kamera mikroskop eksternal (Dynabook 0H9MN5 / UVC). Mendukung resolusi penuh HD/1.3MP, penguat ketajaman kaki IC, anti-silau timah, dan cubit layar."
+                    android:textColor="#94A3B8"
+                    android:textSize="11.5sp" />
+            </LinearLayout>
+
+            <!-- KARTU 2: MIKROSKOP KAMERA HP -->
+            <LinearLayout
+                android:id="@+id/cardModeHp"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginBottom="12dp"
+                android:background="@drawable/bg_hub_card_hp"
+                android:clickable="true"
+                android:focusable="true"
+                android:orientation="vertical"
+                android:padding="16dp">
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal">
+
+                    <ImageView
+                        android:layout_width="20dp"
+                        android:layout_height="20dp"
+                        android:layout_marginEnd="8dp"
+                        app:srcCompat="@drawable/ic_camera"
+                        android:contentDescription="Kamera HP" />
+
+                    <TextView
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:letterSpacing="0.05"
+                        android:text="MIKROSKOP KAMERA HP"
+                        android:textColor="#ECFDF5"
+                        android:textSize="14sp"
+                        android:textStyle="bold" />
+
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:background="@drawable/bg_pill_status"
+                        android:fontFamily="monospace"
+                        android:paddingStart="9dp"
+                        android:paddingTop="3dp"
+                        android:paddingEnd="9dp"
+                        android:paddingBottom="3dp"
+                        android:text="● SIAP PAKAI"
+                        android:textColor="#6EE7B7"
+                        android:textSize="10sp"
+                        android:textStyle="bold" />
+                </LinearLayout>
+
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="7dp"
+                    android:text="Ruang murni kamera internal HP tanpa bercampur menu USB. Dilengkapi fokus sentuh satu kali kunci, fokus makro manual, lampu senter LED, dan rekam HD."
+                    android:textColor="#94A3B8"
+                    android:textSize="11.5sp" />
+            </LinearLayout>
+
+            <!-- KARTU 3: TERMINAL FLASH ARDUINO NANO -->
+            <LinearLayout
+                android:id="@+id/cardModeArduino"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:background="@drawable/bg_hub_card_term"
+                android:clickable="true"
+                android:focusable="true"
+                android:orientation="vertical"
+                android:padding="16dp">
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal">
+
+                    <ImageView
+                        android:layout_width="20dp"
+                        android:layout_height="20dp"
+                        android:layout_marginEnd="8dp"
+                        app:srcCompat="@drawable/ic_flash"
+                        android:contentDescription="Flash Arduino" />
+
+                    <TextView
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:letterSpacing="0.05"
+                        android:text="TERMINAL FLASH ARDUINO"
+                        android:textColor="#F0FDF4"
+                        android:textSize="14sp"
+                        android:textStyle="bold" />
+
+                    <TextView
+                        android:id="@+id/txtHubNanoBadge"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:background="@drawable/bg_pill_status"
+                        android:fontFamily="monospace"
+                        android:paddingStart="9dp"
+                        android:paddingTop="3dp"
+                        android:paddingEnd="9dp"
+                        android:paddingBottom="3dp"
+                        android:text="○ PORT SIAGA"
+                        android:textColor="#86EFAC"
+                        android:textSize="10sp"
+                        android:textStyle="bold" />
+                </LinearLayout>
+
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="7dp"
+                    android:text="Konsol pemrograman bergaya terminal scripting. Deteksi otomatis chip CH340/ATmega328P saat dicolok OTG, log penulisan memori baris demi baris, &amp; kalibrasi EEPROM."
+                    android:textColor="#94A3B8"
+                    android:textSize="11.5sp" />
+            </LinearLayout>
+
         </LinearLayout>
     </ScrollView>
 

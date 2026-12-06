@@ -9,7 +9,9 @@ add_library(mikroskop_uvc SHARED
 target_link_options(mikroskop_uvc PRIVATE "-Wl,-z,max-page-size=16384")
 
 find_library(log-lib log)
+find_library(jnigraphics-lib jnigraphics)
 
 target_link_libraries(mikroskop_uvc
     ${log-lib}
+    ${jnigraphics-lib}
 )
