@@ -696,25 +696,40 @@ class UvcCameraEngine(
                         isStreaming = true
 
                         applyHardwareIspSettings(fd, parsed.vcIntf, parsed.itId, parsed.puId)
-                        emitPhase(
-                            UvcConnPhase.CONNECTING,
-                            "Menguji kestabilan gambar ${mode.width}×${mode.height} ${mode.formatName}..."
-                        )
+                        val hasLowerFallback = orderedModes.size > 1 && mode.width > 640
 
-                        // Pengawas Frame Nyata (1.7 detik): jika resolusi ini macet/terpotong di kabel OTG, otomatis turun ke resolusi stabil!
-                        mainHandler.postDelayed({
-                            if (activeSessionEnabled && activeStreamId == newStreamId && !firstFramesConfirmed) {
-                                failedModeKeys.add(mode.key)
-                                if (preferredModeKey == mode.key) {
-                                    preferredModeKey = "AUTO"
-                                    onMessage("OTG tidak kuat ${mode.width}×${mode.height}, beralih ke resolusi stabil")
-                                }
-                                val curDev = usbManager.deviceList.values.firstOrNull { isUvcCameraDevice(it) }
-                                if (curDev != null && usbManager.hasPermission(curDev)) {
-                                    openUvcDevice(curDev, forceReopen = true)
+                        if (!hasLowerFallback) {
+                            // Mode dasar terjamin (640x480 / satu-satunya mode tersisa) -> langsung buka layar tanpa tunggu!
+                            firstFramesConfirmed = true
+                            mainHandler.post {
+                                if (activeSessionEnabled && activeStreamId == newStreamId) {
+                                    configureTransform(textureView.width, textureView.height)
+                                    currentPhase = UvcConnPhase.STREAMING
+                                    currentDetailMsg = "$activeDeviceName • ${mode.width}×${mode.height} ${mode.formatName}"
+                                    publishStatus()
+                                    onMessage("$activeDeviceName • ${mode.width}×${mode.height} ${mode.formatName}")
                                 }
                             }
-                        }, 1750L)
+                        } else {
+                            emitPhase(
+                                UvcConnPhase.CONNECTING,
+                                "Membuka ${mode.width}×${mode.height} ${mode.formatName}..."
+                            )
+                            // Hanya untuk mode di atas 640x480: bila 1.5 detik tidak ada frame lewat OTG, turun otomatis 1x ke resolusi stabil
+                            mainHandler.postDelayed({
+                                if (activeSessionEnabled && activeStreamId == newStreamId && !firstFramesConfirmed) {
+                                    failedModeKeys.add(mode.key)
+                                    if (preferredModeKey == mode.key) {
+                                        preferredModeKey = "AUTO"
+                                        onMessage("OTG tidak kuat ${mode.width}×${mode.height}, beralih ke resolusi stabil")
+                                    }
+                                    val curDev = usbManager.deviceList.values.firstOrNull { isUvcCameraDevice(it) }
+                                    if (curDev != null && usbManager.hasPermission(curDev)) {
+                                        openUvcDevice(curDev, forceReopen = true)
+                                    }
+                                }
+                            }, 1500L)
+                        }
                         return
                     }
                 }
@@ -910,7 +925,7 @@ class UvcCameraEngine(
         val finalBmp = renderedBmp ?: return
 
         val cnt = ++sessionValidFrames
-        if (!firstFramesConfirmed && cnt >= 2) {
+        if (!firstFramesConfirmed && cnt >= 1) {
             firstFramesConfirmed = true
             val confirmedId = streamId
             mainHandler.post {

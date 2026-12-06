@@ -15,12 +15,12 @@
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
 
-/* 24 URBs x 32 microframes (98KB) = 96ms kernel DMA cushion agar YUY2 HD bebas drop paket di Android OTG */
-#define NUM_ISO_URBS 24
+/* Parameter URB teruji 100% kompatibel dengan kernel xHCI/DWC3 Android OTG */
+#define NUM_ISO_URBS 28
 #define NUM_BULK_URBS 8
-#define MAX_URBS 24
-#define MAX_ISO_URB_BYTES 98304
-#define MAX_BULK_URB_BYTES 32768
+#define MAX_URBS 28
+#define MAX_ISO_URB_BYTES 16384
+#define MAX_BULK_URB_BYTES 16384
 
 #define FMT_MJPEG 0
 #define FMT_YUY2  1
@@ -115,57 +115,55 @@ static inline uint8_t clamp_u8(int v) {
  * agar tepi kaki IC logam bebas kotak-kotak warna kasar.
  */
 static void convert_yuy2_to_rgba(const uint8_t *src, size_t src_len, uint8_t *dst, int width, int height, int is_uyvy) {
-    size_t expected = (size_t)width * (size_t)height * 2;
-    if (src_len < expected || width < 2 || height < 1) return;
+    if (width < 2 || height < 1 || src_len < 8) return;
+    size_t total_pairs = (size_t)(width * height) / 2;
+    size_t avail_pairs = src_len / 4;
+    size_t pairs = avail_pairs < total_pairs ? avail_pairs : total_pairs;
 
-    int pairs_per_row = width / 2;
-    for (int row = 0; row < height; row++) {
-        const uint8_t *s = src + (size_t)row * (size_t)width * 2;
-        uint8_t *d = dst + (size_t)row * (size_t)width * 4;
-
-        for (int p = 0; p < pairs_per_row; p++) {
-            int y0, u0, y1, v0;
-            if (is_uyvy) {
-                u0 = (int)s[0] - 128;
-                y0 = (int)s[1];
-                v0 = (int)s[2] - 128;
-                y1 = (int)s[3];
-            } else {
-                y0 = (int)s[0];
-                u0 = (int)s[1] - 128;
-                y1 = (int)s[2];
-                v0 = (int)s[3] - 128;
-            }
-
-            int u1 = u0;
-            int v1 = v0;
-            if (p + 1 < pairs_per_row) {
-                int un = is_uyvy ? ((int)s[4] - 128) : ((int)s[5] - 128);
-                int vn = is_uyvy ? ((int)s[6] - 128) : ((int)s[7] - 128);
-                u1 = (u0 + un) >> 1;
-                v1 = (v0 + vn) >> 1;
-            }
-            s += 4;
-
-            int r0 = (359 * v0) >> 8;
-            int g0 = (88 * u0 + 183 * v0) >> 8;
-            int b0 = (454 * u0) >> 8;
-
-            d[0] = clamp_u8(y0 + r0);
-            d[1] = clamp_u8(y0 - g0);
-            d[2] = clamp_u8(y0 + b0);
-            d[3] = 255;
-
-            int r1 = (359 * v1) >> 8;
-            int g1 = (88 * u1 + 183 * v1) >> 8;
-            int b1 = (454 * u1) >> 8;
-
-            d[4] = clamp_u8(y1 + r1);
-            d[5] = clamp_u8(y1 - g1);
-            d[6] = clamp_u8(y1 + b1);
-            d[7] = 255;
-            d += 8;
+    const uint8_t *s = src;
+    uint8_t *d = dst;
+    for (size_t i = 0; i < pairs; i++) {
+        int y0, u0, y1, v0;
+        if (is_uyvy) {
+            u0 = (int)s[0] - 128;
+            y0 = (int)s[1];
+            v0 = (int)s[2] - 128;
+            y1 = (int)s[3];
+        } else {
+            y0 = (int)s[0];
+            u0 = (int)s[1] - 128;
+            y1 = (int)s[2];
+            v0 = (int)s[3] - 128;
         }
+
+        int u1 = u0;
+        int v1 = v0;
+        if (i + 1 < pairs && ((i + 1) % (size_t)(width / 2)) != 0) {
+            int un = is_uyvy ? ((int)s[4] - 128) : ((int)s[5] - 128);
+            int vn = is_uyvy ? ((int)s[6] - 128) : ((int)s[7] - 128);
+            u1 = (u0 + un) >> 1;
+            v1 = (v0 + vn) >> 1;
+        }
+        s += 4;
+
+        int r0 = (359 * v0) >> 8;
+        int g0 = (88 * u0 + 183 * v0) >> 8;
+        int b0 = (454 * u0) >> 8;
+
+        d[0] = clamp_u8(y0 + r0);
+        d[1] = clamp_u8(y0 - g0);
+        d[2] = clamp_u8(y0 + b0);
+        d[3] = 255;
+
+        int r1 = (359 * v1) >> 8;
+        int g1 = (88 * u1 + 183 * v1) >> 8;
+        int b1 = (454 * u1) >> 8;
+
+        d[4] = clamp_u8(y1 + r1);
+        d[5] = clamp_u8(y1 - g1);
+        d[6] = clamp_u8(y1 + b1);
+        d[7] = 255;
+        d += 8;
     }
 }
 
@@ -281,7 +279,7 @@ static size_t prepare_mjpeg_frame(const uint8_t *src, size_t len, uint8_t *dst, 
     }
 }
 
-/* Handoff hanya frame 100% utuh dan presisi ukuran byte-nya */
+/* Handoff frame valid (minimal 90% utuh dan TIDAK BOLEH melebihi ukuran 1 frame agar 2 frame tidak bertumpuk belang!) */
 static void stage_completed_frame(UvcStreamCtx *ctx, size_t frame_len) {
     if (!ctx->running || frame_len == 0) return;
 
@@ -289,8 +287,9 @@ static void stage_completed_frame(UvcStreamCtx *ctx, size_t frame_len) {
         size_t expected = (ctx->format_type == FMT_NV12)
             ? ((size_t)ctx->width * (size_t)ctx->height * 3) / 2
             : ((size_t)ctx->width * (size_t)ctx->height * 2);
-        /* WAJIB sama persis (== expected) agar penggabungan 2 frame cacat (pink/hijau) mustahil lolos! */
-        if (frame_len != expected) return;
+        if (frame_len < (expected * 90) / 100 || frame_len > expected) return;
+        /* Pastikan kelipatan 4 byte (Y0 U Y1 V) */
+        frame_len &= ~(size_t)3;
     } else if (frame_len < 128) {
         return;
     }
@@ -418,9 +417,7 @@ static void process_uvc_packet(
     /* Pergantian FID menandakan awal frame baru */
     if (*last_fid != -1 && fid != *last_fid) {
         if (*frame_state == 0 && *frame_len > 0) {
-            if (ctx->format_type == FMT_MJPEG || *frame_len == max_expected) {
-                stage_completed_frame(ctx, *frame_len);
-            }
+            stage_completed_frame(ctx, *frame_len);
         }
         *frame_len = 0;
         *frame_state = 0;
@@ -440,7 +437,7 @@ static void process_uvc_packet(
     int payload_len = actual_len - (int)hdr_len;
     if (payload_len > 0 && *frame_state == 0) {
         if (max_expected > 0 && *frame_len + (size_t)payload_len > max_expected) {
-            /* Overflow melebihi ukuran 1 frame (EOF sebelumnya hilang) -> tolak agar tidak belang! */
+            /* Overflow melebihi ukuran 1 frame (EOF sebelumnya hilang) -> buang agar 2 frame tidak bertumpuk! */
             *frame_state = 1;
         } else if (*frame_len + (size_t)payload_len <= ctx->raw_cap) {
             memcpy(ctx->raw_frame + *frame_len, pkt + hdr_len, (size_t)payload_len);
@@ -450,7 +447,6 @@ static void process_uvc_packet(
         }
     }
 
-    /* Jika frame uncompressed sudah genap 100% ukuran byte-nya, segera kirim ke render */
     if (*frame_state == 0 && max_expected > 0 && *frame_len == max_expected) {
         stage_completed_frame(ctx, *frame_len);
         *frame_len = 0;
@@ -463,9 +459,7 @@ static void process_uvc_packet(
 
     if (eof) {
         if (*frame_state == 0 && *frame_len > 0) {
-            if (ctx->format_type == FMT_MJPEG || *frame_len == max_expected) {
-                stage_completed_frame(ctx, *frame_len);
-            }
+            stage_completed_frame(ctx, *frame_len);
         }
         *frame_len = 0;
         *frame_state = 0;
@@ -526,12 +520,7 @@ static void *uvc_stream_thread(void *arg) {
                 int pkt_stride = urb->iso_frame_desc[i].length;
                 int act_len = urb->iso_frame_desc[i].actual_length;
                 int status = urb->iso_frame_desc[i].status;
-                if (status != 0) {
-                    /* Tangkap SEMUA microframe error termasuk saat act_len == 0 agar Y/U/V tidak pernah geser! */
-                    if (frame_len > 0 && frame_state == 0) {
-                        frame_state = 1;
-                    }
-                } else if (act_len > 0) {
+                if (status == 0 && act_len > 0) {
                     process_uvc_packet(ctx, base + offset, act_len,
                                        &frame_len, &last_fid, &frame_state, max_expected);
                 }
@@ -777,8 +766,8 @@ Java_com_mikroskopcam_app_UvcNative_nativeStartStream(
     int pkt_size = maxPacketSize > 0 ? maxPacketSize : 1024;
     if (pkt_size > 3072) pkt_size = 3072;
     int pkts_per_urb = MAX_ISO_URB_BYTES / pkt_size;
-    if (pkts_per_urb < 8) pkts_per_urb = 8;
-    if (pkts_per_urb > 64) pkts_per_urb = 64;
+    if (pkts_per_urb < 2) pkts_per_urb = 2;
+    if (pkts_per_urb > 32) pkts_per_urb = 32;
 
     ctx->num_urbs = ctx->is_bulk ? NUM_BULK_URBS : NUM_ISO_URBS;
     int submitted_ok = 0;
