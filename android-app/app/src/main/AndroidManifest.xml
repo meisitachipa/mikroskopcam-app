@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
-    <!-- Kamera wajib untuk tampilan mikroskop -->
+    <!-- Wajib diberikan terlebih dahulu di Android 9-16 agar sistem mengizinkan akses USB UVC Camera -->
     <uses-permission android:name="android.permission.CAMERA" />
 
     <!-- Simpan foto/video ke Galeri untuk Android 5 - 9 (API 21 - 28).
@@ -33,7 +33,7 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
 
-            <!-- Auto-deteksi saat kabel USB OTG Arduino Nano dicolok -->
+            <!-- Auto-deteksi & simpan izin permanen untuk Kamera USB UVC & Arduino Nano -->
             <intent-filter>
                 <action android:name="android.hardware.usb.action.USB_DEVICE_ATTACHED" />
             </intent-filter>
@@ -41,6 +41,16 @@
                 android:name="android.hardware.usb.action.USB_DEVICE_ATTACHED"
                 android:resource="@xml/device_filter" />
         </activity>
+
+        <!-- Receiver eksplisit untuk PendingIntent UsbManager.requestPermission (Android 5 s/d Android 16) -->
+        <receiver
+            android:name=".UsbPermissionBroadcastReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="com.mikroskopcam.app.USB_PERMISSION_UVC" />
+                <action android:name="com.mikroskopcam.app.USB_PERMISSION_SERIAL" />
+            </intent-filter>
+        </receiver>
 
     </application>
 </manifest>

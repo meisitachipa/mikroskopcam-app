@@ -66,7 +66,7 @@ class MainActivity : AppCompatActivity() {
     private val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.US)
 
     private var workspace: WorkspaceMode = WorkspaceMode.HOME_HUB
-    private var pendingPhoneCameraAfterPerm = false
+    private var pendingWorkspaceAfterPerm: WorkspaceMode? = null
 
     private var latestTelemetry = ArduinoTelemetry()
     private var uvcStatus = UvcStatus()
@@ -249,6 +249,10 @@ class MainActivity : AppCompatActivity() {
 
         syncFitFillTileUi()
         refreshHomeHubStatus()
+        // Android 9-16 mewajibkan izin CAMERA diberikan terlebih dahulu agar pop-up izin USB UVC diizinkan tampil!
+        if (!hasCameraPermission()) {
+            requestCameraPermissions()
+        }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -361,13 +365,18 @@ class MainActivity : AppCompatActivity() {
 
     private fun setupHomeHub() {
         binding.cardModeUsb.setOnClickListener {
-            enterWorkspace(WorkspaceMode.USB_MICROSCOPE)
+            if (hasCameraPermission()) {
+                enterWorkspace(WorkspaceMode.USB_MICROSCOPE)
+            } else {
+                pendingWorkspaceAfterPerm = WorkspaceMode.USB_MICROSCOPE
+                requestCameraPermissions()
+            }
         }
         binding.cardModeHp.setOnClickListener {
             if (hasCameraPermission()) {
                 enterWorkspace(WorkspaceMode.PHONE_CAMERA)
             } else {
-                pendingPhoneCameraAfterPerm = true
+                pendingWorkspaceAfterPerm = WorkspaceMode.PHONE_CAMERA
                 requestCameraPermissions()
             }
         }
@@ -713,14 +722,18 @@ class MainActivity : AppCompatActivity() {
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode == REQ_PERMISSIONS) {
+            val target = pendingWorkspaceAfterPerm
+            pendingWorkspaceAfterPerm = null
             if (hasCameraPermission()) {
-                if (pendingPhoneCameraAfterPerm) {
-                    pendingPhoneCameraAfterPerm = false
-                    enterWorkspace(WorkspaceMode.PHONE_CAMERA)
+                if (target != null) {
+                    enterWorkspace(target)
                 }
-            } else {
-                pendingPhoneCameraAfterPerm = false
-                Toast.makeText(this, "Izin kamera diperlukan untuk mode Kamera HP", Toast.LENGTH_LONG).show()
+            } else if (target != null) {
+                Toast.makeText(
+                    this,
+                    "Izin Kamera wajib disetujui terlebih dahulu agar Android mengizinkan akses Kamera USB / HP",
+                    Toast.LENGTH_LONG
+                ).show()
             }
         }
     }

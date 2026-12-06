@@ -74,19 +74,17 @@ class ArduinoUsbController(
 
     private var receiversRegistered = false
 
-    private val permissionReceiver = object : BroadcastReceiver() {
-        override fun onReceive(ctx: Context, intent: Intent) {
-            if (intent.action != ACTION_USB_PERMISSION) return
-            permissionPendingId = -1
-            val granted = intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)
-            val device = getUsbDeviceExtra(intent)
-            if (granted && device != null && !pausedForFlashing) {
-                onEventLog("+ Izin USB Serial disetujui oleh sistem Android")
-                connectDevice(device)
-            } else if (!granted) {
-                onEventLog("! Izin akses USB Serial ditolak")
-                publishState(ArduinoTelemetry(connected = false))
-            }
+    private fun handleSerialPermissionResult(intent: Intent) {
+        permissionPendingId = -1
+        val device = getUsbDeviceExtra(intent)
+        val granted = intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false) ||
+            (device != null && usbManager.hasPermission(device))
+        if (granted && device != null && !pausedForFlashing) {
+            onEventLog("+ Izin USB Serial disetujui oleh sistem Android")
+            connectDevice(device)
+        } else if (!granted) {
+            onEventLog("! Izin akses USB Serial belum diberikan")
+            publishState(ArduinoTelemetry(connected = false))
         }
     }
 
@@ -135,13 +133,10 @@ class ArduinoUsbController(
 
     fun start(allowAutoPermission: Boolean) {
         autoRequestPermission = allowAutoPermission
+        UsbPermissionBroadcastReceiver.onSerialPermissionResult = { intent ->
+            mainHandler.post { handleSerialPermissionResult(intent) }
+        }
         if (!receiversRegistered) {
-            ContextCompat.registerReceiver(
-                context,
-                permissionReceiver,
-                IntentFilter(ACTION_USB_PERMISSION),
-                ContextCompat.RECEIVER_NOT_EXPORTED
-            )
             val attachFilter = IntentFilter().apply {
                 addAction(UsbManager.ACTION_USB_DEVICE_ATTACHED)
                 addAction(UsbManager.ACTION_USB_DEVICE_DETACHED)
@@ -162,10 +157,10 @@ class ArduinoUsbController(
     fun stop() {
         autoRequestPermission = false
         permissionPendingId = -1
+        UsbPermissionBroadcastReceiver.onSerialPermissionResult = null
         sendStop()
         disconnect()
         if (receiversRegistered) {
-            try { context.unregisterReceiver(permissionReceiver) } catch (_: Exception) {}
             try { context.unregisterReceiver(attachReceiver) } catch (_: Exception) {}
             receiversRegistered = false
         }
@@ -203,19 +198,20 @@ class ArduinoUsbController(
         permissionRequestedAtMs = now
         onEventLog("> Meminta izin akses USB untuk ${detectChipName(device)} (${formatVidPid(device)})...")
 
-        val permIntent = Intent(ACTION_USB_PERMISSION).apply {
-            setPackage(context.packageName)
-        }
-        val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
-        } else {
-            PendingIntent.FLAG_UPDATE_CURRENT
-        }
-        val pi = PendingIntent.getBroadcast(context, 2, permIntent, flags)
         try {
+            val permIntent = Intent(context, UsbPermissionBroadcastReceiver::class.java).apply {
+                action = UsbPermissionBroadcastReceiver.ACTION_USB_PERMISSION_SERIAL
+            }
+            val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
+            } else {
+                PendingIntent.FLAG_UPDATE_CURRENT
+            }
+            val pi = PendingIntent.getBroadcast(context, 102, permIntent, flags)
             usbManager.requestPermission(device, pi)
-        } catch (_: Exception) {
+        } catch (e: Exception) {
             permissionPendingId = -1
+            onEventLog("! Gagal meminta izin USB Serial: ${e.message}")
             publishState(ArduinoTelemetry(connected = false))
         }
     }

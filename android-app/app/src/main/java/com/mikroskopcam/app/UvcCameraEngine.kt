@@ -1,10 +1,12 @@
 package com.mikroskopcam.app
 
+import android.Manifest
 import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
@@ -154,6 +156,7 @@ class UvcCameraEngine(
     private var activeDeviceId: Int = -1
     private var permissionPendingDeviceId: Int = -1
     private var permissionRequestedAtMs: Long = 0L
+    private var deniedDeviceId: Int = -1
 
     @Volatile
     private var activeStreamId: Int = 0
@@ -300,22 +303,23 @@ class UvcCameraEngine(
         }
     }
 
-    private val permissionReceiver = object : BroadcastReceiver() {
-        override fun onReceive(ctx: Context, intent: Intent) {
-            if (intent.action != ACTION_USB_PERMISSION_UVC) return
-            permissionPendingDeviceId = -1
-            if (!activeSessionEnabled) return
+    private fun handleUvcPermissionResult(intent: Intent) {
+        permissionPendingDeviceId = -1
+        if (!activeSessionEnabled) return
 
-            val granted = intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)
-            val dev = extractUsbDevice(intent)
-            if (granted && dev != null) {
-                openUvcDevice(dev)
-            } else if (!granted) {
-                emitPhase(
-                    UvcConnPhase.ERROR,
-                    "Izin akses USB ditolak. Ketuk Pindai Ulang lalu pilih Izinkan."
-                )
-            }
+        val dev = extractUsbDevice(intent)
+        val granted = intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false) ||
+            (dev != null && usbManager.hasPermission(dev))
+
+        if (granted && dev != null) {
+            deniedDeviceId = -1
+            openUvcDevice(dev)
+        } else {
+            deniedDeviceId = dev?.deviceId ?: -1
+            emitPhase(
+                UvcConnPhase.ERROR,
+                "Izin USB belum diberikan. Ketuk PINDAI ULANG lalu tekan OK pada jendela sistem."
+            )
         }
     }
 
@@ -327,6 +331,7 @@ class UvcCameraEngine(
 
             when (intent.action) {
                 UsbManager.ACTION_USB_DEVICE_ATTACHED -> {
+                    deniedDeviceId = -1
                     // Tunggu 280ms agar Android menerapkan auto-grant izin dari device_filter.xml tanpa pop-up ganda!
                     if (!isStreaming) {
                         emitPhase(
@@ -339,6 +344,9 @@ class UvcCameraEngine(
                 UsbManager.ACTION_USB_DEVICE_DETACHED -> {
                     if (dev.deviceId == permissionPendingDeviceId) {
                         permissionPendingDeviceId = -1
+                    }
+                    if (dev.deviceId == deniedDeviceId) {
+                        deniedDeviceId = -1
                     }
                     if (dev.deviceId == activeDeviceId || isStreaming) {
                         if (isRecording) stopRecording(save = true)
@@ -385,13 +393,11 @@ class UvcCameraEngine(
 
     fun start() {
         activeSessionEnabled = true
+        deniedDeviceId = -1
+        UsbPermissionBroadcastReceiver.onUvcPermissionResult = { intent ->
+            mainHandler.post { handleUvcPermissionResult(intent) }
+        }
         if (!receiversRegistered) {
-            ContextCompat.registerReceiver(
-                context,
-                permissionReceiver,
-                IntentFilter(ACTION_USB_PERMISSION_UVC),
-                ContextCompat.RECEIVER_NOT_EXPORTED
-            )
             val filter = IntentFilter().apply {
                 addAction(UsbManager.ACTION_USB_DEVICE_ATTACHED)
                 addAction(UsbManager.ACTION_USB_DEVICE_DETACHED)
@@ -416,6 +422,8 @@ class UvcCameraEngine(
     fun stop() {
         activeSessionEnabled = false
         permissionPendingDeviceId = -1
+        deniedDeviceId = -1
+        UsbPermissionBroadcastReceiver.onUvcPermissionResult = null
         mainHandler.removeCallbacks(debouncedScanRunnable)
         mainHandler.removeCallbacks(autoPollScanRunnable)
         if (isRecording) {
@@ -423,7 +431,6 @@ class UvcCameraEngine(
         }
         closeUvcInternal(notifyIdle = true)
         if (receiversRegistered) {
-            try { context.unregisterReceiver(permissionReceiver) } catch (_: Exception) {}
             try { context.unregisterReceiver(hotplugReceiver) } catch (_: Exception) {}
             receiversRegistered = false
         }
@@ -452,9 +459,26 @@ class UvcCameraEngine(
         if (!activeSessionEnabled) return false
         if (isStreaming) return true
 
+        if (manualTrigger) {
+            deniedDeviceId = -1
+            permissionPendingDeviceId = -1
+        }
+
+        // Pastikan izin runtime CAMERA sudah aktif (wajib di Android 9-16 untuk membuka kamera UVC)
+        val hasCamPerm = ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
+            PackageManager.PERMISSION_GRANTED
+        if (!hasCamPerm) {
+            emitPhase(
+                UvcConnPhase.PERMISSION,
+                "Setujui izin Kamera Android terlebih dahulu agar sistem mengizinkan Kamera USB"
+            )
+            return false
+        }
+
         val uvcDevice = usbManager.deviceList.values.firstOrNull { isUvcCameraDevice(it) }
         if (uvcDevice == null) {
             permissionPendingDeviceId = -1
+            deniedDeviceId = -1
             val nextPhase = if (currentPhase == UvcConnPhase.RECONNECTING && !manualTrigger) {
                 UvcConnPhase.RECONNECTING
             } else {
@@ -474,12 +498,17 @@ class UvcCameraEngine(
 
         if (usbManager.hasPermission(uvcDevice)) {
             permissionPendingDeviceId = -1
+            deniedDeviceId = -1
             openUvcDevice(uvcDevice)
         } else {
+            // Jika user baru saja menolak pop-up, jangan tembak ulang otomatis setiap detik (tunggu tombol Pindai Ulang)
+            if (uvcDevice.deviceId == deniedDeviceId && !manualTrigger) {
+                return false
+            }
+
             val now = SystemClock.elapsedRealtime()
-            // Cegah pengiriman pop-up izin beruntun untuk device yang sama
             if (permissionPendingDeviceId == uvcDevice.deviceId && !manualTrigger &&
-                (now - permissionRequestedAtMs) < 6000L
+                (now - permissionRequestedAtMs) < 8000L
             ) {
                 return true
             }
@@ -487,22 +516,24 @@ class UvcCameraEngine(
             permissionRequestedAtMs = now
             emitPhase(
                 UvcConnPhase.PERMISSION,
-                "Menunggu persetujuan izin USB Android (centang 'Selalu izinkan')"
+                "Menunggu persetujuan izin USB Android (centang 'Selalu izinkan' lalu tekan OK)"
             )
 
-            val permIntent = Intent(ACTION_USB_PERMISSION_UVC).apply {
-                setPackage(context.packageName)
-            }
-            val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
-            } else {
-                PendingIntent.FLAG_UPDATE_CURRENT
-            }
-            val pi = PendingIntent.getBroadcast(context, 1, permIntent, flags)
             try {
+                // Wajib Intent Eksplisit (memakai class UsbPermissionBroadcastReceiver) untuk Android 14-16 FLAG_MUTABLE!
+                val permIntent = Intent(context, UsbPermissionBroadcastReceiver::class.java).apply {
+                    action = UsbPermissionBroadcastReceiver.ACTION_USB_PERMISSION_UVC
+                }
+                val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
+                } else {
+                    PendingIntent.FLAG_UPDATE_CURRENT
+                }
+                val pi = PendingIntent.getBroadcast(context, 101, permIntent, flags)
                 usbManager.requestPermission(uvcDevice, pi)
             } catch (e: Exception) {
                 permissionPendingDeviceId = -1
+                deniedDeviceId = uvcDevice.deviceId
                 emitPhase(UvcConnPhase.ERROR, "Gagal meminta izin USB: ${e.message}")
             }
         }
