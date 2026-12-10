@@ -481,17 +481,31 @@
                     android:id="@+id/btnAntiGlare"
                     android:layout_width="match_parent"
                     android:layout_height="32dp"
-                    android:layout_marginBottom="7dp"
+                    android:layout_marginBottom="5dp"
                     android:background="@drawable/bg_tile_active"
                     android:clickable="true"
                     android:focusable="true"
                     android:gravity="center"
-                    android:text="ANTI-DELAY &amp; ANTI-SILAU: ON"
+                    android:text="ANTI-DELAY 30FPS &amp; ANTI-KABUT: ON"
                     android:textColor="#E0F2FE"
-                    android:textSize="10sp"
+                    android:textSize="9.5sp"
                     android:textStyle="bold" />
 
-                <!-- Slider Ketajaman IC -->
+                <TextView
+                    android:id="@+id/btnPcbColorFilter"
+                    android:layout_width="match_parent"
+                    android:layout_height="30dp"
+                    android:layout_marginBottom="7dp"
+                    android:background="@drawable/bg_seg_container"
+                    android:clickable="true"
+                    android:focusable="true"
+                    android:gravity="center"
+                    android:text="WARNA: ASLI REAL KAMERA"
+                    android:textColor="#E2E8F0"
+                    android:textSize="9.5sp"
+                    android:textStyle="bold" />
+
+                <!-- Slider Ketajaman IC (50% = Asli Pabrik) -->
                 <LinearLayout
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
@@ -512,7 +526,7 @@
                         android:layout_height="wrap_content"
                         android:layout_weight="1"
                         android:max="100"
-                        android:progress="65" />
+                        android:progress="50" />
 
                     <TextView
                         android:id="@+id/valSharpness"
@@ -520,12 +534,12 @@
                         android:layout_height="wrap_content"
                         android:fontFamily="monospace"
                         android:gravity="end"
-                        android:text="65%"
+                        android:text="50%"
                         android:textColor="#E2E8F0"
                         android:textSize="10sp" />
                 </LinearLayout>
 
-                <!-- Slider Kontras -->
+                <!-- Slider Kontras (100% = Asli Pabrik) -->
                 <LinearLayout
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
@@ -547,7 +561,7 @@
                         android:layout_height="wrap_content"
                         android:layout_weight="1"
                         android:max="100"
-                        android:progress="58" />
+                        android:progress="50" />
 
                     <TextView
                         android:id="@+id/valContrast"
@@ -555,12 +569,12 @@
                         android:layout_height="wrap_content"
                         android:fontFamily="monospace"
                         android:gravity="end"
-                        android:text="108%"
+                        android:text="100%"
                         android:textColor="#E2E8F0"
                         android:textSize="10sp" />
                 </LinearLayout>
 
-                <!-- Slider Cahaya USB -->
+                <!-- Slider Cahaya USB (100% = Asli Pabrik) -->
                 <LinearLayout
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
@@ -582,7 +596,7 @@
                         android:layout_height="wrap_content"
                         android:layout_weight="1"
                         android:max="100"
-                        android:progress="45" />
+                        android:progress="50" />
 
                     <TextView
                         android:id="@+id/valUsbExposure"
@@ -590,7 +604,7 @@
                         android:layout_height="wrap_content"
                         android:fontFamily="monospace"
                         android:gravity="end"
-                        android:text="95%"
+                        android:text="100%"
                         android:textColor="#E2E8F0"
                         android:textSize="10sp" />
                 </LinearLayout>
@@ -604,7 +618,7 @@
                     android:clickable="true"
                     android:focusable="true"
                     android:gravity="center"
-                    android:text="RESET GAMBAR DEFAULT"
+                    android:text="RESET MURNI ASLI PABRIK"
                     android:textColor="#94A3B8"
                     android:textSize="9.5sp"
                     android:textStyle="bold" />
@@ -1330,6 +1344,7 @@
                         android:contentDescription="Grid" />
 
                     <TextView
+                        android:id="@+id/txtGridSub"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
                         android:layout_marginTop="3dp"
@@ -1912,7 +1927,7 @@
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="7dp"
-                    android:text="Ruang khusus kamera mikroskop eksternal (Dynabook 0H9MN5 / UVC). Mendukung resolusi penuh HD/1.3MP, penguat ketajaman kaki IC, anti-silau timah, dan cubit layar."
+                    android:text="Ruang khusus kamera mikroskop eksternal (ThinkPad Helix 5MP/1080p &amp; UVC). Warna &amp; kontras murni asli pabrik kamera, anti-delay 30fps, foto asli 5MP, &amp; geser zoom."
                     android:textColor="#94A3B8"
                     android:textSize="11.5sp" />
             </LinearLayout>

@@ -73,19 +73,20 @@ class MainActivity : AppCompatActivity() {
 
     private var isLocked = false
     private var isHudVisible = true
-    private var isGridVisible = false
+    private var gridModeState = 0
     private var isInverted = false
     private var isFrozenState = false
     private var isNanoSectionExpanded = false
     private var isTermEepromExpanded = false
 
-    // Parameter tersimpan (Default jernih bebas black-crush & prioritas 30 FPS Anti-Delay)
+    // Parameter tersimpan (100% Murni Real Pabrik Kamera: 50% Tajam / 100% Kontras / 100% Cahaya)
     private var savedUvcModeKey = "AUTO"
-    private var savedSharpness = 28
+    private var savedSharpness = 50
     private var savedContrast = 100
-    private var savedUsbExposure = 106
+    private var savedUsbExposure = 100
     private var savedAntiGlare = true
     private var savedUsbFitMode = false
+    private var savedColorFilterOrd = 0
 
     private var speedZoom = 45
     private var speedFocus = 28
@@ -108,6 +109,7 @@ class MainActivity : AppCompatActivity() {
     private var touchDownX = 0f
     private var touchDownY = 0f
     private var lastDragX = 0f
+    private var lastDragY = 0f
     private var dragMoved = false
     private var wasPinching = false
     private var lastFocusCmdMs = 0L
@@ -237,7 +239,8 @@ class MainActivity : AppCompatActivity() {
             contrast = savedContrast,
             exposure = savedUsbExposure,
             antiGlare = savedAntiGlare,
-            fitMode = savedUsbFitMode
+            fitMode = savedUsbFitMode,
+            colorFilter = PcbColorFilter.values().getOrElse(savedColorFilterOrd) { PcbColorFilter.REAL_NATURAL }
         )
 
         setupHomeHub()
@@ -248,10 +251,17 @@ class MainActivity : AppCompatActivity() {
         setupBackNavigation()
 
         syncFitFillTileUi()
+        syncGridTileUi()
         refreshHomeHubStatus()
         // Android 9-16 mewajibkan izin CAMERA diberikan terlebih dahulu agar pop-up izin USB UVC diizinkan tampil!
         if (!hasCameraPermission()) {
+            if (uvcEngine.hasAttachedUvcHardware()) {
+                pendingWorkspaceAfterPerm = WorkspaceMode.USB_MICROSCOPE
+            }
             requestCameraPermissions()
+        } else if (uvcEngine.hasAttachedUvcHardware()) {
+            // Kamera mikroskop USB sudah menancap di OTG -> langsung buka layar Live Mikroskop USB otomatis!
+            enterWorkspace(WorkspaceMode.USB_MICROSCOPE)
         }
     }
 
@@ -260,7 +270,17 @@ class MainActivity : AppCompatActivity() {
         setIntent(intent)
         if (intent.action == UsbManager.ACTION_USB_DEVICE_ATTACHED) {
             when (workspace) {
-                WorkspaceMode.HOME_HUB -> refreshHomeHubStatus()
+                WorkspaceMode.HOME_HUB -> {
+                    refreshHomeHubStatus()
+                    if (uvcEngine.hasAttachedUvcHardware()) {
+                        if (hasCameraPermission()) {
+                            enterWorkspace(WorkspaceMode.USB_MICROSCOPE)
+                        } else {
+                            pendingWorkspaceAfterPerm = WorkspaceMode.USB_MICROSCOPE
+                            requestCameraPermissions()
+                        }
+                    }
+                }
                 WorkspaceMode.USB_MICROSCOPE -> {
                     uvcEngine.onUsbAttachIntentReceived()
                     usbController.scanAndConnect(askPermission = false)
@@ -460,7 +480,8 @@ class MainActivity : AppCompatActivity() {
                 binding.uvcPreview.visibility = View.VISIBLE
                 binding.touchOverlay.visibility = View.VISIBLE
                 binding.bottomBadgesRow.visibility = View.VISIBLE
-                binding.crosshairView.visibility = if (isGridVisible) View.VISIBLE else View.GONE
+                binding.crosshairView.gridMode = gridModeState
+                binding.crosshairView.visibility = if (gridModeState > 0) View.VISIBLE else View.GONE
 
                 syncZoomReadoutUi()
                 syncFitFillTileUi()
@@ -496,7 +517,8 @@ class MainActivity : AppCompatActivity() {
                 binding.bottomBadgesRow.visibility = View.VISIBLE
                 binding.sideTab.visibility = View.VISIBLE
                 binding.hudBarContainer.visibility = if (isHudVisible) View.VISIBLE else View.GONE
-                binding.crosshairView.visibility = if (isGridVisible) View.VISIBLE else View.GONE
+                binding.crosshairView.gridMode = gridModeState
+                binding.crosshairView.visibility = if (gridModeState > 0) View.VISIBLE else View.GONE
 
                 syncZoomReadoutUi()
                 syncFitFillTileUi()
@@ -792,6 +814,7 @@ class MainActivity : AppCompatActivity() {
                     touchDownX = event.x
                     touchDownY = event.y
                     lastDragX = event.x
+                    lastDragY = event.y
                     dragMoved = false
                     wasPinching = false
                 }
@@ -805,30 +828,40 @@ class MainActivity : AppCompatActivity() {
                     if (event.pointerCount == 1 && !wasPinching && !scaleDetector.isInProgress) {
                         val totalDx = event.x - touchDownX
                         val totalDy = event.y - touchDownY
-                        if (abs(totalDx) > 14f || abs(totalDy) > 14f) {
+                        if (abs(totalDx) > 10f || abs(totalDy) > 10f) {
                             dragMoved = true
                         }
                         if (dragMoved) {
-                            val now = System.currentTimeMillis()
-                            val stepDx = event.x - lastDragX
-                            if (now - lastFocusCmdMs >= 55L && abs(stepDx) >= 8f) {
-                                lastFocusCmdMs = now
+                            if (workspace == WorkspaceMode.USB_MICROSCOPE && uvcStatus.streaming && uvcEngine.zoomFactor > 1.01f) {
+                                // Geser posisi tampilan (Pan 2D) saat gambar sedang di-zoom > 1.0x!
+                                val dx = event.x - lastDragX
+                                val dy = event.y - lastDragY
                                 lastDragX = event.x
-                                autofocus.cancel()
+                                lastDragY = event.y
+                                uvcEngine.panBy(dx, dy)
+                            } else {
+                                val now = System.currentTimeMillis()
+                                val stepDx = event.x - lastDragX
+                                if (now - lastFocusCmdMs >= 55L && abs(stepDx) >= 8f) {
+                                    lastFocusCmdMs = now
+                                    lastDragX = event.x
+                                    lastDragY = event.y
+                                    autofocus.cancel()
 
-                                if (workspace == WorkspaceMode.USB_MICROSCOPE && usbController.isConnected()) {
-                                    val sens = 0.25f + (speedFocus / 100f) * 0.55f
-                                    val steps = (stepDx * sens).roundToInt()
-                                    if (steps != 0) {
-                                        usbController.sendFocus(steps)
-                                        showTopNotice(if (steps > 0) "FOKUS USB +" else "FOKUS USB −")
-                                    }
-                                } else if (workspace == WorkspaceMode.PHONE_CAMERA) {
-                                    val deltaFrac = (stepDx / binding.touchOverlay.width.coerceAtLeast(300)) * 1.4f
-                                    if (cameraController.adjustPhoneManualFocus(deltaFrac)) {
-                                        val pct = (cameraController.phoneFocusFraction * 100f).roundToInt()
-                                        syncHpFocusAndTorchUi()
-                                        showTopNotice("FOKUS MAKRO HP $pct%")
+                                    if (workspace == WorkspaceMode.USB_MICROSCOPE && usbController.isConnected()) {
+                                        val sens = 0.25f + (speedFocus / 100f) * 0.55f
+                                        val steps = (stepDx * sens).roundToInt()
+                                        if (steps != 0) {
+                                            usbController.sendFocus(steps)
+                                            showTopNotice(if (steps > 0) "FOKUS USB +" else "FOKUS USB −")
+                                        }
+                                    } else if (workspace == WorkspaceMode.PHONE_CAMERA) {
+                                        val deltaFrac = (stepDx / binding.touchOverlay.width.coerceAtLeast(300)) * 1.4f
+                                        if (cameraController.adjustPhoneManualFocus(deltaFrac)) {
+                                            val pct = (cameraController.phoneFocusFraction * 100f).roundToInt()
+                                            syncHpFocusAndTorchUi()
+                                            showTopNotice("FOKUS MAKRO HP $pct%")
+                                        }
                                     }
                                 }
                             }
@@ -902,7 +935,20 @@ class MainActivity : AppCompatActivity() {
             uvcEngine.setAntiGlareMode(savedAntiGlare)
             syncIspControlsUi()
             savePrefs()
-            showTopNotice(if (savedAntiGlare) "ANTI-DELAY & ANTI-SILAU: ON" else "MODE CAHAYA STANDAR")
+            showTopNotice(if (savedAntiGlare) "ANTI-DELAY 30FPS & ANTI-KABUT: ON" else "MODE CAHAYA STANDAR PABRIK")
+        }
+
+        binding.btnPcbColorFilter.setOnClickListener {
+            val next = uvcEngine.cyclePcbColorFilter()
+            savedColorFilterOrd = next.ordinal
+            syncIspControlsUi()
+            savePrefs()
+            val msg = when (next) {
+                PcbColorFilter.REAL_NATURAL -> "WARNA: ASLI REAL KAMERA"
+                PcbColorFilter.MONO_CONTRAST -> "WARNA: HITAM-PUTIH KONTRAS TIMAH"
+                PcbColorFilter.INVERT_TRACE -> "WARNA: NEGATIF CEK JALUR"
+            }
+            showTopNotice(msg)
         }
 
         binding.seekSharpness.setOnSeekBarChangeListener(simpleSeek { p ->
@@ -928,13 +974,15 @@ class MainActivity : AppCompatActivity() {
 
         binding.btnResetIsp.setOnClickListener {
             uvcEngine.resetImageTuning()
+            uvcEngine.resetPan()
             savedSharpness = uvcEngine.sharpnessPercent
             savedContrast = uvcEngine.contrastPercent
             savedUsbExposure = uvcEngine.exposurePercent
             savedAntiGlare = uvcEngine.antiGlareFastMode
+            savedColorFilterOrd = uvcEngine.pcbColorFilter.ordinal
             syncIspControlsUi()
             savePrefs()
-            showTopNotice("Setelan gambar dikembalikan ke standar tajam")
+            showTopNotice("100% Murni Asli Pabrik Kamera dipulihkan")
         }
 
         // Lipat / Buka bagian Motor USB Nano
@@ -1066,7 +1114,21 @@ class MainActivity : AppCompatActivity() {
             Color.parseColor(if (savedAntiGlare) "#E0F2FE" else "#94A3B8")
         )
         binding.btnAntiGlare.text =
-            if (savedAntiGlare) "ANTI-DELAY & ANTI-SILAU: ON" else "ANTI-DELAY & ANTI-SILAU: OFF"
+            if (savedAntiGlare) "ANTI-DELAY 30FPS & ANTI-KABUT: ON" else "ANTI-DELAY 30FPS & ANTI-KABUT: OFF"
+
+        val filterMode = PcbColorFilter.values().getOrElse(savedColorFilterOrd) { PcbColorFilter.REAL_NATURAL }
+        val isFiltered = filterMode != PcbColorFilter.REAL_NATURAL
+        binding.btnPcbColorFilter.setBackgroundResource(
+            if (isFiltered) R.drawable.bg_tile_active else R.drawable.bg_seg_container
+        )
+        binding.btnPcbColorFilter.setTextColor(
+            Color.parseColor(if (isFiltered) "#E0F2FE" else "#E2E8F0")
+        )
+        binding.btnPcbColorFilter.text = when (filterMode) {
+            PcbColorFilter.REAL_NATURAL -> "WARNA: ASLI REAL KAMERA"
+            PcbColorFilter.MONO_CONTRAST -> "WARNA: HITAM-PUTIH TIMAH"
+            PcbColorFilter.INVERT_TRACE -> "WARNA: NEGATIF JALUR"
+        }
     }
 
     // ==================== SIDEBAR KANAN: ALAT KERJA & TAMPILAN ====================
@@ -1082,8 +1144,9 @@ class MainActivity : AppCompatActivity() {
         binding.btnSnap.setOnClickListener {
             setRightSidebarOpen(false)
             if (workspace == WorkspaceMode.USB_MICROSCOPE && uvcStatus.streaming) {
+                val resLabel = "${uvcStatus.width}×${uvcStatus.height}"
                 uvcEngine.capturePhoto { ok ->
-                    showTopNotice(if (ok) "FOTO USB TERSIMPAN KE GALERI" else "GAGAL SIMPAN FOTO")
+                    showTopNotice(if (ok) "FOTO ASLI $resLabel TERSIMPAN KE GALERI" else "GAGAL SIMPAN FOTO")
                 }
             } else if (workspace == WorkspaceMode.PHONE_CAMERA) {
                 cameraController.capturePhoto { ok ->
@@ -1204,11 +1267,15 @@ class MainActivity : AppCompatActivity() {
         }
 
         binding.btnGrid.setOnClickListener {
-            isGridVisible = !isGridVisible
-            binding.crosshairView.visibility = if (isGridVisible) View.VISIBLE else View.GONE
-            binding.btnGrid.setBackgroundResource(
-                if (isGridVisible) R.drawable.bg_tile_active else R.drawable.bg_tile
-            )
+            gridModeState = (gridModeState + 1) % 3
+            savePrefs()
+            syncGridTileUi()
+            val label = when (gridModeState) {
+                1 -> "GARIS BANTU: SILANG TENGAH"
+                2 -> "GARIS BANTU: PETAK PRESISI IC"
+                else -> "GARIS BANTU: MATI"
+            }
+            showTopNotice(label)
         }
 
         binding.btnLock.setOnClickListener {
@@ -1309,6 +1376,21 @@ class MainActivity : AppCompatActivity() {
         binding.btnMirror.setBackgroundResource(
             if (mir) R.drawable.bg_tile_active else R.drawable.bg_tile
         )
+    }
+
+    private fun syncGridTileUi() {
+        binding.crosshairView.gridMode = gridModeState
+        val shouldShow = gridModeState > 0 &&
+            (workspace == WorkspaceMode.USB_MICROSCOPE || workspace == WorkspaceMode.PHONE_CAMERA)
+        binding.crosshairView.visibility = if (shouldShow) View.VISIBLE else View.GONE
+        binding.btnGrid.setBackgroundResource(
+            if (gridModeState > 0) R.drawable.bg_tile_active else R.drawable.bg_tile
+        )
+        binding.txtGridSub.text = when (gridModeState) {
+            1 -> "Silang"
+            2 -> "Petak"
+            else -> "Grid"
+        }
     }
 
     private fun syncHpFocusAndTorchUi() {
@@ -1702,12 +1784,14 @@ class MainActivity : AppCompatActivity() {
 
     private fun loadSavedPrefs() {
         val sp = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
-        savedUvcModeKey = sp.getString("uvc_mode_key_v3", "AUTO") ?: "AUTO"
-        savedSharpness = sp.getInt("uvc_sharpness_v3", 28).coerceIn(0, 100)
-        savedContrast = sp.getInt("uvc_contrast_v3", 100).coerceIn(50, 150)
-        savedUsbExposure = sp.getInt("uvc_exposure_v3", 106).coerceIn(50, 150)
-        savedAntiGlare = sp.getBoolean("uvc_anti_glare_v3", true)
+        savedUvcModeKey = sp.getString("uvc_mode_key_v4", "AUTO") ?: "AUTO"
+        savedSharpness = sp.getInt("uvc_sharpness_v4", 50).coerceIn(0, 100)
+        savedContrast = sp.getInt("uvc_contrast_v4", 100).coerceIn(50, 150)
+        savedUsbExposure = sp.getInt("uvc_exposure_v4", 100).coerceIn(50, 150)
+        savedAntiGlare = sp.getBoolean("uvc_anti_glare_v4", true)
         savedUsbFitMode = sp.getBoolean("uvc_fit_mode_v2", false)
+        savedColorFilterOrd = sp.getInt("uvc_color_filter_v4", 0).coerceIn(0, 2)
+        gridModeState = sp.getInt("grid_mode_v4", 0).coerceIn(0, 2)
 
         speedZoom = sp.getInt("speed_zoom", 45).coerceIn(1, 100)
         speedFocus = sp.getInt("speed_focus", 28).coerceIn(1, 100)
@@ -1731,12 +1815,14 @@ class MainActivity : AppCompatActivity() {
 
     private fun savePrefs() {
         getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
-            .putString("uvc_mode_key_v3", savedUvcModeKey)
-            .putInt("uvc_sharpness_v3", savedSharpness)
-            .putInt("uvc_contrast_v3", savedContrast)
-            .putInt("uvc_exposure_v3", savedUsbExposure)
-            .putBoolean("uvc_anti_glare_v3", savedAntiGlare)
+            .putString("uvc_mode_key_v4", savedUvcModeKey)
+            .putInt("uvc_sharpness_v4", savedSharpness)
+            .putInt("uvc_contrast_v4", savedContrast)
+            .putInt("uvc_exposure_v4", savedUsbExposure)
+            .putBoolean("uvc_anti_glare_v4", savedAntiGlare)
             .putBoolean("uvc_fit_mode_v2", savedUsbFitMode)
+            .putInt("uvc_color_filter_v4", savedColorFilterOrd)
+            .putInt("grid_mode_v4", gridModeState)
             .putInt("speed_zoom", speedZoom)
             .putInt("speed_focus", speedFocus)
             .putInt("drive_mode", currentDriveMode)

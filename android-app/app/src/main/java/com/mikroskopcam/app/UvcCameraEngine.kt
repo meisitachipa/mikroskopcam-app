@@ -9,6 +9,7 @@ import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.ColorMatrix
 import android.graphics.ColorMatrixColorFilter
@@ -27,11 +28,18 @@ import android.os.Looper
 import android.os.SystemClock
 import android.view.Surface
 import android.view.TextureView
+import android.view.View
 import androidx.core.content.ContextCompat
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicInteger
+
+enum class PcbColorFilter {
+    REAL_NATURAL,
+    MONO_CONTRAST,
+    INVERT_TRACE
+}
 
 enum class UvcConnPhase {
     IDLE,
@@ -93,12 +101,17 @@ class UvcCameraEngine(
         private const val CT_AE_PRIORITY_CONTROL = 0x0300
         private const val CT_EXPOSURE_TIME_ABSOLUTE_CONTROL = 0x0400
 
-        // Processing Unit (PU) Controls
+        // Processing Unit (PU) Controls — sesuai standar resmi USB Video Class (linux/usb/video.h)
         private const val PU_BACKLIGHT_COMPENSATION_CONTROL = 0x0100
         private const val PU_BRIGHTNESS_CONTROL = 0x0200
         private const val PU_CONTRAST_CONTROL = 0x0300
+        private const val PU_GAIN_CONTROL = 0x0400
         private const val PU_POWER_LINE_FREQUENCY_CONTROL = 0x0500
-        private const val PU_SHARPNESS_CONTROL = 0x0700
+        private const val PU_HUE_CONTROL = 0x0600
+        private const val PU_SATURATION_CONTROL = 0x0700
+        private const val PU_SHARPNESS_CONTROL = 0x0800
+        private const val PU_GAMMA_CONTROL = 0x0900
+        private const val PU_WHITE_BALANCE_TEMPERATURE_AUTO_CONTROL = 0x0B00
 
         private val KNOWN_SERIAL_VIDS = setOf(6790, 1027, 4292, 1659, 9025, 10755)
 
@@ -203,6 +216,11 @@ class UvcCameraEngine(
         private set
     val maxZoomFactor: Float = 6.0f
 
+    var panOffsetX: Float = 0f
+        private set
+    var panOffsetY: Float = 0f
+        private set
+
     var fitFullFrame: Boolean = false
         private set
 
@@ -211,14 +229,19 @@ class UvcCameraEngine(
     var mirrorHorizontal: Boolean = false
         private set
 
-    // ISP Image Tuning Parameters (Default netral jernih bebas black-crush & bebas noise kasar)
-    var sharpnessPercent: Int = 28
+    // Parameter ISP Murni Real Pabrik Kamera:
+    // sharpnessPercent = 50 -> 100% nilai asli REQ_GET_DEF pabrik (tanpa penajam buatan)
+    // contrastPercent  = 100 -> 100% nilai asli REQ_GET_DEF pabrik
+    // exposurePercent  = 100 -> 100% nilai asli REQ_GET_DEF pabrik
+    var sharpnessPercent: Int = 50
         private set
     var contrastPercent: Int = 100
         private set
-    var exposurePercent: Int = 106
+    var exposurePercent: Int = 100
         private set
     var antiGlareFastMode: Boolean = true
+        private set
+    var pcbColorFilter: PcbColorFilter = PcbColorFilter.REAL_NATURAL
         private set
 
     @Volatile
@@ -253,7 +276,10 @@ class UvcCameraEngine(
         inPreferredConfig = Bitmap.Config.ARGB_8888
     }
 
-    private val drawPaint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.DITHER_FLAG)
+    // Blit murni ke Surface tanpa ColorMatrix CPU agar 1080p/5MP mencapai 30 FPS penuh;
+    // filter warna dijalankan 100% di GPU Hardware Layer pada TextureView!
+    private val gpuLayerPaint = Paint(Paint.FILTER_BITMAP_FLAG)
+    private var activeGpuColorMatrix: ColorMatrix? = null
     private val dstRect = Rect()
     private val recRect = Rect()
 
@@ -397,7 +423,8 @@ class UvcCameraEngine(
         contrast: Int,
         exposure: Int,
         antiGlare: Boolean,
-        fitMode: Boolean
+        fitMode: Boolean,
+        colorFilter: PcbColorFilter = PcbColorFilter.REAL_NATURAL
     ) {
         preferredModeKey = modeKey.ifBlank { "AUTO" }
         sharpnessPercent = sharpness.coerceIn(0, 100)
@@ -405,6 +432,7 @@ class UvcCameraEngine(
         exposurePercent = exposure.coerceIn(50, 150)
         antiGlareFastMode = antiGlare
         fitFullFrame = fitMode
+        pcbColorFilter = colorFilter
         rebuildColorMatrix()
     }
 
@@ -651,7 +679,11 @@ class UvcCameraEngine(
 
                 val candidateEps = selectCandidateEndpoints(parsed.endpoints, negotiatedPayload, mode.formatType)
                 for (ep in candidateEps) {
-                    val cap = maxOf(mode.width * mode.height * 4 + 16384, 3 * 1024 * 1024)
+                    val cap = if (mode.formatType == UvcNative.FMT_MJPEG) {
+                        maxOf(mode.width * mode.height + 65536, 4 * 1024 * 1024)
+                    } else {
+                        maxOf(mode.width * mode.height * 4 + 16384, 3 * 1024 * 1024)
+                    }
                     val outBuf = ByteBuffer.allocateDirect(cap).order(ByteOrder.nativeOrder())
 
                     streamWidth = mode.width
@@ -765,7 +797,8 @@ class UvcCameraEngine(
         }
         return when (device.vendorId) {
             1614 -> "SuYin HD Cam"
-            1266 -> "Chicony Cam"
+            1226 -> "ThinkPad Helix Cam"
+            1266 -> "Chicony HD Cam"
             3034 -> "Realtek UVC"
             3141, 3142 -> "Sonix UVC"
             22582 -> "Bison UVC"
@@ -778,7 +811,7 @@ class UvcCameraEngine(
         list.add(
             UvcVideoModeOption(
                 key = "AUTO",
-                label = "AUTO • Servis Anti-Delay (25–30fps)",
+                label = "AUTO • Jernih Anti-Delay (FHD 30fps)",
                 width = 0,
                 height = 0,
                 formatType = -1,
@@ -789,25 +822,28 @@ class UvcCameraEngine(
         list.add(
             UvcVideoModeOption(
                 key = "AUTO_HD",
-                label = "AUTO HD • Cek Jalur Diam (Maks)",
+                label = "AUTO 5MP/MAKS • Cek Jalur Detail",
                 width = 0,
                 height = 0,
                 formatType = -1,
                 formatName = "AUTO_HD",
-                nominalFps = 10
+                nominalFps = 15
             )
         )
         val seenKeys = HashSet<String>()
-        // Urutkan pilihan manual: mode mulus >= 24 FPS di atas, lalu resolusi terbesar
+        // Urutkan pilihan manual: resolusi terbesar & MJPEG mulus mudah dipilih
         val sortedForMenu = modes.sortedWith(
-            compareByDescending<UvcMode> { if (it.nominalFps >= 24) 1 else 0 }
-                .thenByDescending { it.width * it.height }
+            compareByDescending<UvcMode> { it.width * it.height }
                 .thenBy { if (it.formatType == UvcNative.FMT_MJPEG) 0 else 1 }
                 .thenByDescending { it.nominalFps }
         )
         for (m in sortedForMenu) {
             if (seenKeys.add(m.key)) {
                 val tag = when {
+                    m.width >= 2500 && m.height >= 1900 -> "5MP"
+                    m.width >= 2048 && m.height >= 1500 -> "3MP"
+                    m.width >= 1920 && m.height >= 1080 -> "FHD"
+                    m.width >= 1600 && m.height >= 1200 -> "2MP"
                     m.width >= 1280 && m.height >= 960 -> "1.3MP"
                     m.width >= 1280 && m.height >= 720 -> "HD"
                     else -> ""
@@ -925,12 +961,12 @@ class UvcCameraEngine(
             }
 
             if (bmp != null) {
-                // Cegah double-sharpening (yang memicu noise pasir & beban CPU):
-                // Jika chip kamera sudah mendukung PU_SHARPNESS_CONTROL, penajam C hanya aktif saat ekstra > 55%
+                // Default 50% = 0% penajam buatan (100% murni ketajaman asli sensor kamera).
+                // Penajam software C hanya aktif bila chip kamera TIDAK punya PU_SHARPNESS_CONTROL & slider > 55%.
                 val softSharp = if (hwSharpnessOk) {
-                    ((sharpnessPercent - 55) * 65 / 45).coerceIn(0, 65)
+                    0
                 } else {
-                    ((sharpnessPercent - 25) * 65 / 75).coerceIn(0, 65)
+                    ((sharpnessPercent - 55) * 60 / 45).coerceIn(0, 60)
                 }
                 if (softSharp > 0) {
                     UvcNative.nativeSharpenBitmap(bmp, softSharp)
@@ -946,12 +982,13 @@ class UvcCameraEngine(
                     try {
                         val canvas = surf.lockCanvas(null)
                         if (canvas != null) {
-                            canvas.drawColor(Color.BLACK)
+                            // Blit cepat tanpa ColorMatrix CPU (0ms overhead); filter warna ditangani GPU TextureView!
                             if (canvas.width == bmp.width && canvas.height == bmp.height) {
-                                canvas.drawBitmap(bmp, 0f, 0f, drawPaint)
+                                canvas.drawBitmap(bmp, 0f, 0f, null)
                             } else {
+                                canvas.drawColor(Color.BLACK)
                                 dstRect.set(0, 0, canvas.width, canvas.height)
-                                canvas.drawBitmap(bmp, null, dstRect, drawPaint)
+                                canvas.drawBitmap(bmp, null, dstRect, null)
                             }
                             surf.unlockCanvasAndPost(canvas)
                         }
@@ -985,7 +1022,8 @@ class UvcCameraEngine(
                         val rc = recSurf.lockCanvas(null)
                         if (rc != null) {
                             recRect.set(0, 0, rc.width, rc.height)
-                            rc.drawBitmap(finalBmp, null, recRect, drawPaint)
+                            val recPaint = if (activeGpuColorMatrix != null) gpuLayerPaint else null
+                            rc.drawBitmap(finalBmp, null, recRect, recPaint)
                             recSurf.unlockCanvasAndPost(rc)
                         }
                     } catch (_: Exception) {}
@@ -1011,11 +1049,15 @@ class UvcCameraEngine(
         }
     }
 
-    // ==================== KONTROL TAMPILAN & ISP PRO ====================
+    // ==================== KONTROL TAMPILAN, GESER ZOOM & ISP MURNI PABRIK ====================
 
     fun setZoomFraction(fraction: Float): Float {
         val f = fraction.coerceIn(0f, 1f)
         zoomFactor = 1.0f + f * (maxZoomFactor - 1.0f)
+        if (zoomFactor <= 1.01f) {
+            panOffsetX = 0f
+            panOffsetY = 0f
+        }
         mainHandler.post { configureTransform(textureView.width, textureView.height) }
         return zoomFactor
     }
@@ -1026,6 +1068,23 @@ class UvcCameraEngine(
         return setZoomFraction(frac)
     }
 
+    fun panBy(dxPx: Float, dyPx: Float) {
+        if (zoomFactor <= 1.01f) {
+            panOffsetX = 0f
+            panOffsetY = 0f
+            return
+        }
+        panOffsetX += dxPx
+        panOffsetY += dyPx
+        configureTransform(textureView.width, textureView.height)
+    }
+
+    fun resetPan() {
+        panOffsetX = 0f
+        panOffsetY = 0f
+        configureTransform(textureView.width, textureView.height)
+    }
+
     fun toggleFitMode(): Boolean {
         fitFullFrame = !fitFullFrame
         configureTransform(textureView.width, textureView.height)
@@ -1034,6 +1093,8 @@ class UvcCameraEngine(
 
     fun rotate90(): Int {
         userRotationDeg = (userRotationDeg + 90) % 360
+        panOffsetX = 0f
+        panOffsetY = 0f
         configureTransform(textureView.width, textureView.height)
         return userRotationDeg
     }
@@ -1044,12 +1105,22 @@ class UvcCameraEngine(
         return mirrorHorizontal
     }
 
+    fun cyclePcbColorFilter(): PcbColorFilter {
+        pcbColorFilter = when (pcbColorFilter) {
+            PcbColorFilter.REAL_NATURAL -> PcbColorFilter.MONO_CONTRAST
+            PcbColorFilter.MONO_CONTRAST -> PcbColorFilter.INVERT_TRACE
+            PcbColorFilter.INVERT_TRACE -> PcbColorFilter.REAL_NATURAL
+        }
+        rebuildColorMatrix()
+        return pcbColorFilter
+    }
+
     fun setSharpness(pct: Int) {
         sharpnessPercent = pct.coerceIn(0, 100)
         val conn = usbConnection
         if (conn != null && activePuId > 0 && activeVcIntf >= 0) {
-            hwSharpnessOk = setNormalizedPuControl(
-                conn.fileDescriptor, activeVcIntf, activePuId, PU_SHARPNESS_CONTROL, sharpnessPercent / 100f
+            hwSharpnessOk = setDefCenteredPuControl(
+                conn.fileDescriptor, activeVcIntf, activePuId, PU_SHARPNESS_CONTROL, sharpnessPercent / 100f, isSigned = false
             )
         }
     }
@@ -1059,8 +1130,8 @@ class UvcCameraEngine(
         val conn = usbConnection
         if (conn != null && activePuId > 0 && activeVcIntf >= 0) {
             val norm = (contrastPercent - 50) / 100f
-            hwContrastOk = setNormalizedPuControl(
-                conn.fileDescriptor, activeVcIntf, activePuId, PU_CONTRAST_CONTROL, norm
+            hwContrastOk = setDefCenteredPuControl(
+                conn.fileDescriptor, activeVcIntf, activePuId, PU_CONTRAST_CONTROL, norm, isSigned = false
             )
         }
         rebuildColorMatrix()
@@ -1072,12 +1143,12 @@ class UvcCameraEngine(
         if (conn != null && activeVcIntf >= 0) {
             if (activePuId > 0) {
                 val norm = (exposurePercent - 50) / 100f
-                hwBrightnessOk = setNormalizedPuControl(
-                    conn.fileDescriptor, activeVcIntf, activePuId, PU_BRIGHTNESS_CONTROL, norm
+                hwBrightnessOk = setDefCenteredPuControl(
+                    conn.fileDescriptor, activeVcIntf, activePuId, PU_BRIGHTNESS_CONTROL, norm, isSigned = true
                 )
             }
-            if (antiGlareFastMode && activeItId > 0) {
-                applyAntiGlareShutterControl(conn.fileDescriptor, activeVcIntf, activeItId)
+            if (activeItId > 0) {
+                applyShutterAndFpsLock(conn.fileDescriptor, activeVcIntf, activeItId)
             }
         }
         rebuildColorMatrix()
@@ -1092,10 +1163,11 @@ class UvcCameraEngine(
     }
 
     fun resetImageTuning() {
-        sharpnessPercent = 28
+        sharpnessPercent = 50
         contrastPercent = 100
-        exposurePercent = 106
+        exposurePercent = 100
         antiGlareFastMode = true
+        pcbColorFilter = PcbColorFilter.REAL_NATURAL
         val conn = usbConnection
         if (conn != null && activeVcIntf >= 0) {
             applyHardwareIspSettings(conn.fileDescriptor, activeVcIntf, activeItId, activePuId)
@@ -1105,92 +1177,202 @@ class UvcCameraEngine(
     }
 
     private fun rebuildColorMatrix() {
-        synchronized(renderLock) {
-            // Hindari penerapan ganda (double-contrast / double-darkening) jika chip kamera sudah menerima setelan UVC PU!
-            val c = if (hwContrastOk) 1.0f else (contrastPercent / 100f)
-            val bScale = if (hwBrightnessOk) 1.0f else (exposurePercent / 100f)
-            val scale = c * bScale
-            // Gunakan titik tumpu bayangan rendah (48) agar plastik hitam soket LCD & PCB hijau tua TIDAK tertelan hitam pekat
-            val contrastShift = 48f * (1f - c)
-            val brightShift = if (hwBrightnessOk) {
-                if (exposurePercent > 100) (exposurePercent - 100) * 0.28f else 0f
-            } else {
-                (exposurePercent - 100) * 0.55f
+        val c = if (hwContrastOk) 1.0f else (contrastPercent / 100f)
+        val bScale = if (hwBrightnessOk) 1.0f else (exposurePercent / 100f)
+        val scale = c * bScale
+        val contrastShift = 48f * (1f - c)
+        val brightShift = if (hwBrightnessOk) 0f else (exposurePercent - 100) * 0.55f
+        val offset = contrastShift + brightShift
+        val isNeutralScale = kotlin.math.abs(scale - 1f) < 0.005f && kotlin.math.abs(offset) < 0.5f
+
+        val cm: ColorMatrix? = when (pcbColorFilter) {
+            PcbColorFilter.REAL_NATURAL -> {
+                if (isNeutralScale) {
+                    null
+                } else {
+                    ColorMatrix(
+                        floatArrayOf(
+                            scale, 0f, 0f, 0f, offset,
+                            0f, scale, 0f, 0f, offset,
+                            0f, 0f, scale, 0f, offset,
+                            0f, 0f, 0f, 1f, 0f
+                        )
+                    )
+                }
             }
-            val offset = contrastShift + brightShift
-            if (kotlin.math.abs(scale - 1f) < 0.005f && kotlin.math.abs(offset) < 0.5f) {
-                drawPaint.colorFilter = null
-                return
-            }
-            val cm = ColorMatrix(
-                floatArrayOf(
-                    scale, 0f, 0f, 0f, offset,
-                    0f, scale, 0f, 0f, offset,
-                    0f, 0f, scale, 0f, offset,
-                    0f, 0f, 0f, 1f, 0f
+            PcbColorFilter.MONO_CONTRAST -> {
+                // Hitam-Putih Kontras Tinggi untuk inspeksi kaki IC & timah solder tanpa gangguan warna
+                val mc = 1.22f * scale
+                val mo = 128f * (1f - 1.22f) + offset
+                val rW = 0.299f * mc
+                val gW = 0.587f * mc
+                val bW = 0.114f * mc
+                ColorMatrix(
+                    floatArrayOf(
+                        rW, gW, bW, 0f, mo,
+                        rW, gW, bW, 0f, mo,
+                        rW, gW, bW, 0f, mo,
+                        0f, 0f, 0f, 1f, 0f
+                    )
                 )
-            )
-            drawPaint.colorFilter = ColorMatrixColorFilter(cm)
+            }
+            PcbColorFilter.INVERT_TRACE -> {
+                // Negatif / X-Ray jalur tembaga & keretakan fleksibel halus
+                val invOff = 255f - offset
+                ColorMatrix(
+                    floatArrayOf(
+                        -scale, 0f, 0f, 0f, invOff,
+                        0f, -scale, 0f, 0f, invOff,
+                        0f, 0f, -scale, 0f, invOff,
+                        0f, 0f, 0f, 1f, 0f
+                    )
+                )
+            }
+        }
+
+        synchronized(renderLock) {
+            activeGpuColorMatrix = cm
+            gpuLayerPaint.colorFilter = if (cm != null) ColorMatrixColorFilter(cm) else null
+        }
+
+        val applyToView = Runnable {
+            if (cm == null) {
+                if (textureView.layerType != View.LAYER_TYPE_NONE) {
+                    textureView.setLayerType(View.LAYER_TYPE_NONE, null)
+                }
+            } else {
+                textureView.setLayerType(View.LAYER_TYPE_HARDWARE, gpuLayerPaint)
+            }
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            applyToView.run()
+        } else {
+            mainHandler.post(applyToView)
         }
     }
 
     private fun applyHardwareIspSettings(fd: Int, vcIntf: Int, itId: Int, puId: Int) {
         if (vcIntf < 0) return
 
+        // 1. Atur Auto-Exposure Mode terlebih dahulu, BARU kunci Constant FPS (bAutoExposurePriority = 0)
+        // agar firmware Realtek/Lite-On tidak mereset FPS jatuh ke 14-15 FPS!
         if (itId > 0) {
-            val itIndex = (itId shl 8) or (vcIntf and 0xFF)
-            // Kunci bAutoExposurePriority = 0 agar FPS kamera tidak jatuh lambat saat menyolder
-            val aePrio = byteArrayOf(if (antiGlareFastMode) 0x00 else 0x01)
-            UvcNative.nativeControlTransfer(fd, 0x21, REQ_SET_CUR, CT_AE_PRIORITY_CONTROL, itIndex, aePrio, 1, 120)
-            applyAntiGlareShutterControl(fd, vcIntf, itId)
+            applyShutterAndFpsLock(fd, vcIntf, itId)
         }
 
         if (puId > 0) {
             val puIndex = (puId shl 8) or (vcIntf and 0xFF)
-            // Frekuensi listrik 50 Hz PLN agar lampu servis bebas kedip (flicker)
-            val fiftyHz = byteArrayOf(0x01)
-            UvcNative.nativeControlTransfer(fd, 0x21, REQ_SET_CUR, PU_POWER_LINE_FREQUENCY_CONTROL, puIndex, fiftyHz, 1, 120)
+            // Frekuensi listrik 50 Hz PLN agar lampu meja bebas kedip
+            UvcNative.nativeControlTransfer(
+                fd, 0x21, REQ_SET_CUR, PU_POWER_LINE_FREQUENCY_CONTROL, puIndex, byteArrayOf(0x01), 1, 120
+            )
 
-            // Matikan Backlight Compensation hanya bila user menurunkan cahaya (< 92%) untuk meredam silau timah;
-            // di kondisi normal biarkan aktif agar PCB hijau tua & bodi plastik soket LCD tetap terlihat jelas!
-            val blc = ByteArray(2)
-            blc[0] = if (antiGlareFastMode && exposurePercent < 92) 0x00 else 0x01
-            UvcNative.nativeControlTransfer(fd, 0x21, REQ_SET_CUR, PU_BACKLIGHT_COMPENSATION_CONTROL, puIndex, blc, 2, 120)
+            // Aktifkan Auto White Balance asli pabrik kamera agar warna PCB terkunci alami
+            UvcNative.nativeControlTransfer(
+                fd, 0x21, REQ_SET_CUR, PU_WHITE_BALANCE_TEMPERATURE_AUTO_CONTROL, puIndex, byteArrayOf(0x01), 1, 120
+            )
 
-            hwSharpnessOk = setNormalizedPuControl(fd, vcIntf, puId, PU_SHARPNESS_CONTROL, sharpnessPercent / 100f)
-            hwContrastOk = setNormalizedPuControl(fd, vcIntf, puId, PU_CONTRAST_CONTROL, (contrastPercent - 50) / 100f)
-            hwBrightnessOk = setNormalizedPuControl(fd, vcIntf, puId, PU_BRIGHTNESS_CONTROL, (exposurePercent - 50) / 100f)
+            // WAJIB pulihkan SATURATION (0x0700), GAMMA (0x0900), HUE (0x0600), & GAIN (0x0400) ke nilai asli pabrik (REQ_GET_DEF)
+            // agar warna tidak pernah pucat atau terkunci hitam-putih!
+            restorePuFactoryDefault(fd, puIndex, PU_SATURATION_CONTROL, 2)
+            restorePuFactoryDefault(fd, puIndex, PU_GAMMA_CONTROL, 2)
+            restorePuFactoryDefault(fd, puIndex, PU_HUE_CONTROL, 2)
+            restorePuFactoryDefault(fd, puIndex, PU_GAIN_CONTROL, 2)
+
+            // Backlight Compensation: matikan (GET_MIN / 0) saat mode Anti-Silau agar tidak mengangkat kabut putih pucat!
+            // Jika mode standar, gunakan REQ_GET_DEF asli pabrik kamera (bukan memaksa 0x01).
+            val blcBuf = ByteArray(2)
+            if (antiGlareFastMode) {
+                if (UvcNative.nativeControlTransfer(fd, 0xA1, REQ_GET_MIN, PU_BACKLIGHT_COMPENSATION_CONTROL, puIndex, blcBuf, 2, 100) != 2) {
+                    blcBuf[0] = 0x00
+                    blcBuf[1] = 0x00
+                }
+                UvcNative.nativeControlTransfer(fd, 0x21, REQ_SET_CUR, PU_BACKLIGHT_COMPENSATION_CONTROL, puIndex, blcBuf, 2, 120)
+            } else {
+                restorePuFactoryDefault(fd, puIndex, PU_BACKLIGHT_COMPENSATION_CONTROL, 2)
+            }
+
+            // Pada posisi default (Tajam 50%, Kontras 100%, Cahaya 100%), tulis persis nilai REQ_GET_DEF asli pabrik!
+            hwSharpnessOk = setDefCenteredPuControl(fd, vcIntf, puId, PU_SHARPNESS_CONTROL, sharpnessPercent / 100f, isSigned = false)
+            hwContrastOk = setDefCenteredPuControl(fd, vcIntf, puId, PU_CONTRAST_CONTROL, (contrastPercent - 50) / 100f, isSigned = false)
+            hwBrightnessOk = setDefCenteredPuControl(fd, vcIntf, puId, PU_BRIGHTNESS_CONTROL, (exposurePercent - 50) / 100f, isSigned = true)
         }
         rebuildColorMatrix()
     }
 
-    private fun applyAntiGlareShutterControl(fd: Int, vcIntf: Int, itId: Int) {
+    private fun applyShutterAndFpsLock(fd: Int, vcIntf: Int, itId: Int) {
         if (itId <= 0 || vcIntf < 0) return
         val itIndex = (itId shl 8) or (vcIntf and 0xFF)
-        if (UvcNative.nativeControlTransfer(fd, 0x21, REQ_SET_CUR, CT_AE_MODE_CONTROL, itIndex, byteArrayOf(0x08), 1, 100) < 0) {
-            UvcNative.nativeControlTransfer(fd, 0x21, REQ_SET_CUR, CT_AE_MODE_CONTROL, itIndex, byteArrayOf(0x02), 1, 100)
+        // Utamakan Auto Mode standar (0x02), fallback ke Aperture Priority (0x08) hanya bila 0x02 ditolak
+        if (UvcNative.nativeControlTransfer(fd, 0x21, REQ_SET_CUR, CT_AE_MODE_CONTROL, itIndex, byteArrayOf(0x02), 1, 100) < 0) {
+            UvcNative.nativeControlTransfer(fd, 0x21, REQ_SET_CUR, CT_AE_MODE_CONTROL, itIndex, byteArrayOf(0x08), 1, 100)
         }
+        // Kirim bAutoExposurePriority = 0 SETELAH AE_MODE agar FPS tetap mulus 30 FPS (tidak anjlok ke 14-15 FPS)
+        val aePrio = byteArrayOf(if (antiGlareFastMode) 0x00 else 0x01)
+        UvcNative.nativeControlTransfer(fd, 0x21, REQ_SET_CUR, CT_AE_PRIORITY_CONTROL, itIndex, aePrio, 1, 120)
     }
 
-    private fun setNormalizedPuControl(fd: Int, vcIntf: Int, puId: Int, controlSelector: Int, norm: Float): Boolean {
-        val wIndex = (puId shl 8) or (vcIntf and 0xFF)
-        val buf = ByteArray(2)
-        if (UvcNative.nativeControlTransfer(fd, 0xA1, REQ_GET_MIN, controlSelector, wIndex, buf, 2, 100) == 2) {
-            val minVal = buf[0].toInt() and 0xFF or (buf[1].toInt() shl 8)
-            val minSigned = minVal.toShort().toInt()
-            if (UvcNative.nativeControlTransfer(fd, 0xA1, REQ_GET_MAX, controlSelector, wIndex, buf, 2, 100) == 2) {
-                val maxVal = buf[0].toInt() and 0xFF or (buf[1].toInt() shl 8)
-                val maxSigned = maxVal.toShort().toInt()
-                if (maxSigned > minSigned) {
-                    val f = norm.coerceIn(0f, 1f)
-                    val target = (minSigned + f * (maxSigned - minSigned)).toInt().coerceIn(minSigned, maxSigned)
-                    buf[0] = (target and 0xFF).toByte()
-                    buf[1] = ((target shr 8) and 0xFF).toByte()
-                    return UvcNative.nativeControlTransfer(fd, 0x21, REQ_SET_CUR, controlSelector, wIndex, buf, 2, 100) >= 0
-                }
-            }
+    private fun restorePuFactoryDefault(fd: Int, puIndex: Int, controlSelector: Int, len: Int): Boolean {
+        val defBuf = ByteArray(len)
+        if (UvcNative.nativeControlTransfer(fd, 0xA1, REQ_GET_DEF, controlSelector, puIndex, defBuf, len, 100) == len) {
+            return UvcNative.nativeControlTransfer(fd, 0x21, REQ_SET_CUR, controlSelector, puIndex, defBuf, len, 100) >= 0
         }
         return false
+    }
+
+    /**
+     * Kontrol PU berpusat tepat di nilai asli pabrik (REQ_GET_DEF):
+     * - norm == 0.50 -> tulis 100% nilai asli REQ_GET_DEF pabrik tanpa ubahan sedikit pun!
+     * - norm <  0.50 -> interpolasi mulus dari GET_MIN ke GET_DEF.
+     * - norm >  0.50 -> interpolasi mulus dari GET_DEF ke GET_MAX.
+     */
+    private fun setDefCenteredPuControl(
+        fd: Int,
+        vcIntf: Int,
+        puId: Int,
+        controlSelector: Int,
+        norm: Float,
+        isSigned: Boolean
+    ): Boolean {
+        val wIndex = (puId shl 8) or (vcIntf and 0xFF)
+        val f = norm.coerceIn(0f, 1f)
+        val defBuf = ByteArray(2)
+        val hasDef = UvcNative.nativeControlTransfer(fd, 0xA1, REQ_GET_DEF, controlSelector, wIndex, defBuf, 2, 100) == 2
+
+        if (kotlin.math.abs(f - 0.5f) <= 0.008f && hasDef) {
+            return UvcNative.nativeControlTransfer(fd, 0x21, REQ_SET_CUR, controlSelector, wIndex, defBuf, 2, 100) >= 0
+        }
+
+        val minBuf = ByteArray(2)
+        val maxBuf = ByteArray(2)
+        if (UvcNative.nativeControlTransfer(fd, 0xA1, REQ_GET_MIN, controlSelector, wIndex, minBuf, 2, 100) != 2) return false
+        if (UvcNative.nativeControlTransfer(fd, 0xA1, REQ_GET_MAX, controlSelector, wIndex, maxBuf, 2, 100) != 2) return false
+
+        fun decode16(b: ByteArray): Int {
+            val u = (b[0].toInt() and 0xFF) or ((b[1].toInt() and 0xFF) shl 8)
+            return if (isSigned) u.toShort().toInt() else u
+        }
+
+        val minVal = decode16(minBuf)
+        val maxVal = decode16(maxBuf)
+        if (maxVal <= minVal) return false
+
+        val defVal = if (hasDef) {
+            decode16(defBuf).coerceIn(minVal, maxVal)
+        } else {
+            (minVal + maxVal) / 2
+        }
+
+        val target = if (f <= 0.5f) {
+            val t = f / 0.5f
+            (minVal + t * (defVal - minVal)).toInt()
+        } else {
+            val t = (f - 0.5f) / 0.5f
+            (defVal + t * (maxVal - defVal)).toInt()
+        }.coerceIn(minVal, maxVal)
+
+        val out = byteArrayOf((target and 0xFF).toByte(), ((target shr 8) and 0xFF).toByte())
+        return UvcNative.nativeControlTransfer(fd, 0x21, REQ_SET_CUR, controlSelector, wIndex, out, 2, 100) >= 0
     }
 
     fun configureTransform(viewWidth: Int, viewHeight: Int) {
@@ -1211,6 +1393,18 @@ class UvcCameraEngine(
         }
         val finalScale = baseScale * zoomFactor
 
+        if (zoomFactor <= 1.01f) {
+            panOffsetX = 0f
+            panOffsetY = 0f
+        } else {
+            val scaledW = rotatedW * finalScale
+            val scaledH = rotatedH * finalScale
+            val maxPanX = ((scaledW - viewWidth).coerceAtLeast(0f)) / 2f
+            val maxPanY = ((scaledH - viewHeight).coerceAtLeast(0f)) / 2f
+            panOffsetX = panOffsetX.coerceIn(-maxPanX, maxPanX)
+            panOffsetY = panOffsetY.coerceIn(-maxPanY, maxPanY)
+        }
+
         val matrix = Matrix()
         matrix.setScale(baseW / viewWidth, baseH / viewHeight, cx, cy)
         if (userRotationDeg != 0) {
@@ -1220,18 +1414,63 @@ class UvcCameraEngine(
         if (mirrorHorizontal) {
             matrix.postScale(-1f, 1f, cx, cy)
         }
+        if (panOffsetX != 0f || panOffsetY != 0f) {
+            matrix.postTranslate(panOffsetX, panOffsetY)
+        }
         textureView.setTransform(matrix)
     }
 
     fun capturePhoto(callback: (Boolean) -> Unit) {
-        val raw = textureView.bitmap
-        if (raw == null) {
+        // Utamakan memotret dari Bitmap asli resolusi penuh sensor (mis. 2592x1944 5MP / 1920x1080 FHD),
+        // bukan sekadar screenshot ukuran layar HP!
+        var nativeCopy: Bitmap? = null
+        var cmCopy: ColorMatrix? = null
+        val rot = userRotationDeg
+        val mir = mirrorHorizontal
+        synchronized(renderLock) {
+            val src = reusableBitmap
+            if (src != null && !src.isRecycled) {
+                nativeCopy = src.copy(Bitmap.Config.ARGB_8888, false)
+                cmCopy = activeGpuColorMatrix?.let { ColorMatrix(it) }
+            }
+        }
+
+        val fallback = if (nativeCopy == null) textureView.bitmap else null
+        if (nativeCopy == null && fallback == null) {
             callback(false)
             return
         }
+
         Thread {
-            val ok = GallerySaver.savePhoto(context, raw)
-            raw.recycle()
+            val toSave: Bitmap = if (nativeCopy != null) {
+                val rawBmp = nativeCopy!!
+                if (rot == 0 && !mir && cmCopy == null) {
+                    rawBmp
+                } else {
+                    val m = Matrix()
+                    if (rot != 0) m.postRotate(rot.toFloat())
+                    if (mir) m.postScale(-1f, 1f)
+                    val transformed = Bitmap.createBitmap(rawBmp, 0, 0, rawBmp.width, rawBmp.height, m, true)
+                    if (transformed !== rawBmp) rawBmp.recycle()
+                    if (cmCopy != null) {
+                        val filtered = Bitmap.createBitmap(transformed.width, transformed.height, Bitmap.Config.ARGB_8888)
+                        val c = Canvas(filtered)
+                        val p = Paint(Paint.FILTER_BITMAP_FLAG).apply {
+                            colorFilter = ColorMatrixColorFilter(cmCopy!!)
+                        }
+                        c.drawBitmap(transformed, 0f, 0f, p)
+                        transformed.recycle()
+                        filtered
+                    } else {
+                        transformed
+                    }
+                }
+            } else {
+                fallback!!
+            }
+
+            val ok = GallerySaver.savePhoto(context, toSave)
+            toSave.recycle()
             mainHandler.post { callback(ok) }
         }.start()
     }
@@ -1392,12 +1631,12 @@ class UvcCameraEngine(
             val reply = ByteArray(ctrlLen)
             val getProbe = UvcNative.nativeControlTransfer(fd, 0xA1, REQ_GET_CUR, VS_PROBE_CONTROL, vsIntf, reply, ctrlLen, 500)
             if (getProbe >= 26) {
-                // Tahap 2 (uvc_fixup_video_ctrl): Pastikan bFormatIndex, bFrameIndex, & dwMaxVideoFrameSize sesuai resolusi target!
+                // Tahap 2 (uvc_fixup_video_ctrl): Pastikan bFormatIndex, bFrameIndex, dwFrameInterval & dwMaxVideoFrameSize sesuai target!
+                reply[0] = 0x01
+                reply[1] = 0x00
                 reply[2] = (mode.formatIndex and 0xFF).toByte()
                 reply[3] = (mode.frameIndex and 0xFF).toByte()
-                if (getLe32(reply, 4) <= 0) {
-                    putLe32(reply, 4, targetInterval)
-                }
+                putLe32(reply, 4, targetInterval)
                 if (exactUncompressedBytes > 0 && getLe32(reply, 18) != exactUncompressedBytes) {
                     putLe32(reply, 18, exactUncompressedBytes)
                 }
@@ -1604,7 +1843,7 @@ class UvcCameraEngine(
                                         val bestIv = ivList.first()
                                         val nomFps = (10_000_000 / bestIv).coerceIn(1, 60)
 
-                                        if (w in 160..1920 && h in 120..1200) {
+                                        if (w in 160..3840 && h in 120..2400) {
                                             val key = "${currentFmtName}_${w}x${h}"
                                             modes.add(
                                                 UvcMode(
@@ -1674,38 +1913,28 @@ class UvcCameraEngine(
     }
 
     /**
-     * Skor khusus menyolder real-time (mode AUTO default):
-     * WAJIB mengutamakan mode >= 24 FPS (25-30 FPS, ~33ms tanpa delay) agar tangan teknisi tidak kelewat
-     * dan soket LCD / komponen SMD tipis tidak meleleh/patah.
-     * - Jika kamera punya MJPEG HD 30fps -> pilih MJPEG 1280x1024 / 1280x720 30fps.
-     * - Jika kamera murni YUY2 (seperti 0H9MN5) -> pilih YUY2 30fps tertinggi (640x480 / 800x600 @ 30fps).
+     * Skor khusus servis real-time terjernih tanpa delay (mode AUTO default):
+     * - Utamakan mode >= 24 FPS (25-30 FPS, ~33ms bebas delay) dengan resolusi paling tinggi
+     *   (mis. ThinkPad Helix 1920x1080 MJPEG @ 30fps otomatis terpilih #1!).
+     * - Jika kamera murni YUY2 (seperti 0H9MN5) -> pilih YUY2 30fps tertinggi.
      */
     private fun scoreSolderingAntiDelay(m: UvcMode): Int {
-        val mjpegBonus = if (m.formatType == UvcNative.FMT_MJPEG) 600 else 0
-        val resScore = ((m.width * m.height) / 1200).coerceAtMost(1800)
+        val mjpegBonus = if (m.formatType == UvcNative.FMT_MJPEG) 900 else 0
+        val resScore = ((m.width * m.height) / 1000).coerceAtMost(5500)
         return when {
-            m.nominalFps >= 24 -> 10_000 + mjpegBonus + resScore + m.nominalFps * 20
-            m.nominalFps >= 15 -> 5_000 + mjpegBonus + resScore + m.nominalFps * 20
-            else -> 1_000 + mjpegBonus + resScore + m.nominalFps * 20
+            m.nominalFps >= 24 -> 20_000 + mjpegBonus + resScore + m.nominalFps * 20
+            m.nominalFps >= 15 -> 10_000 + mjpegBonus + resScore + m.nominalFps * 20
+            else -> 2_000 + mjpegBonus + resScore + m.nominalFps * 20
         }
     }
 
     /**
-     * Skor resolusi maksimal (mode AUTO_HD untuk inspeksi jalur saat papan diam):
+     * Skor resolusi puncak mutlak (mode AUTO_HD untuk inspeksi detail 5MP / 2592x1944):
      */
     private fun scoreMode(formatType: Int, w: Int, h: Int, bestIv: Int, fps: Int): Int {
         if (formatType == UvcNative.FMT_MJPEG) {
-            var s = 3500
-            s += when {
-                w == 1280 && (h == 1024 || h == 960) -> 1500
-                w == 1280 && h == 720 -> 1480
-                w == 1920 && h == 1080 -> 1440
-                w >= 1024 -> 1320
-                w == 800 && h == 600 -> 1080
-                w == 640 && h == 480 -> 900
-                else -> (w * h) / 1500
-            }
-            return s + fps * 10
+            val pixelScore = ((w.toLong() * h.toLong()) / 700L).toInt().coerceAtMost(9000)
+            return 5000 + pixelScore + fps * 12
         } else {
             val bytesPerSec = (w.toLong() * h.toLong() * 2L * 10_000_000L) / bestIv.coerceAtLeast(100_000).toLong()
             if (bytesPerSec > 24_600_000L) {
@@ -1713,8 +1942,9 @@ class UvcCameraEngine(
             }
             var s = 1400
             s += when {
-                w == 1280 && h == 720 -> 1500
-                w == 1280 && (h == 1024 || h == 960) -> 1480
+                w >= 1920 && h >= 1080 -> 1800
+                w == 1280 && (h == 1024 || h == 960) -> 1500
+                w == 1280 && h == 720 -> 1480
                 w == 960 && h == 720 -> 1380
                 w == 800 && h == 600 -> 1320
                 w == 640 && h == 480 -> 1200
