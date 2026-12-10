@@ -649,28 +649,20 @@ class UvcCameraEngine(
         val modeOptions = buildModeOptionList(parsed.modes)
         cachedModeOptions = modeOptions
 
-        // Filter keluar mode yang terbukti melebihi batas bandwidth kabel OTG sesi ini
-        val nonFailed = parsed.modes.filter { it.key !in failedModeKeys }
-        val pool = nonFailed.ifEmpty {
-            failedModeKeys.clear()
-            parsed.modes
-        }
-
-        // Urutan pintar sesuai kebutuhan teknisi:
-        // - "AUTO": Utamakan mode >= 24 FPS (25-30 FPS Anti-Delay) beresolusi tertinggi agar menyolder aman bebas jeda!
-        // - "AUTO_HD": Utamakan resolusi piksel terbesar (1280x1024 / 1280x720) khusus cek jalur saat papan diam!
-        val fastSortedPool = pool.sortedByDescending { scoreSolderingAntiDelay(it) }
+        // Mode murni otomatis bawaan kamera: tanpa mengunci ISP, tanpa memutus ulang!
+        val autoSortedPool = parsed.modes.sortedByDescending { scoreSolderingAntiDelay(it) }
         val orderedModes = when (preferredModeKey) {
-            "AUTO" -> fastSortedPool
-            "AUTO_HD" -> pool
+            "AUTO", "AUTO_HD" -> autoSortedPool
             else -> {
-                val chosen = pool.filter { it.key == preferredModeKey }
-                val others = fastSortedPool.filter { it.key != preferredModeKey }
+                val chosen = parsed.modes.filter { it.key == preferredModeKey }
+                val others = autoSortedPool.filter { it.key != preferredModeKey }
                 chosen + others
             }
         }
 
-        applyHardwareIspSettings(fd, parsed.vcIntf, parsed.itId, parsed.puId)
+        // JANGAN kirim perintah pengunci ISP / Shutter apa pun saat menyambung!
+        // Biarkan firmware asli di dalam chip kamera bekerja 100% otomatis bawaan pabrik tanpa diganggu.
+        rebuildColorMatrix()
 
         for (mode in orderedModes) {
             for (interval in mode.intervals) {
@@ -721,7 +713,9 @@ class UvcCameraEngine(
                         activeStreamId = newStreamId
                         activeModeKey = mode.key
                         sessionValidFrames = 0
-                        firstFramesConfirmed = false
+                        // Langsung buka tampilan kamera seketika TANPA mengunci layar scanning & TANPA timer pemutus 2.4 detik!
+                        // Dengan begitu saat sensor gelap karena sedang dipaskan ke bodi belakang lensa, layar tetap hidup stabil!
+                        firstFramesConfirmed = true
 
                         usbConnection = conn
                         activeDeviceId = device.deviceId
@@ -740,40 +734,14 @@ class UvcCameraEngine(
                         liveFrameMs = 0f
                         isStreaming = true
 
-                        applyHardwareIspSettings(fd, parsed.vcIntf, parsed.itId, parsed.puId)
-                        val hasLowerFallback = orderedModes.size > 1 && mode.width > 640
-
-                        if (!hasLowerFallback) {
-                            // Mode dasar terjamin (640x480 / satu-satunya mode tersisa) -> langsung buka layar tanpa tunggu!
-                            firstFramesConfirmed = true
-                            mainHandler.post {
-                                if (activeSessionEnabled && activeStreamId == newStreamId) {
-                                    configureTransform(textureView.width, textureView.height)
-                                    currentPhase = UvcConnPhase.STREAMING
-                                    currentDetailMsg = "$activeDeviceName • ${mode.width}×${mode.height} ${mode.formatName}"
-                                    publishStatus()
-                                    onMessage("$activeDeviceName • ${mode.width}×${mode.height} ${mode.formatName}")
-                                }
+                        mainHandler.post {
+                            if (activeSessionEnabled && activeStreamId == newStreamId) {
+                                configureTransform(textureView.width, textureView.height)
+                                currentPhase = UvcConnPhase.STREAMING
+                                currentDetailMsg = "$activeDeviceName • ${mode.width}×${mode.height} ${mode.formatName}"
+                                publishStatus()
+                                onMessage("$activeDeviceName • ${mode.width}×${mode.height} ${mode.formatName}")
                             }
-                        } else {
-                            emitPhase(
-                                UvcConnPhase.CONNECTING,
-                                "Membuka ${mode.width}×${mode.height} ${mode.formatName}..."
-                            )
-                            // Beri waktu 2.4 detik bagi sensor CMOS resolusi tinggi (1280x1024 / 1280x720) untuk mengunci PLL & mengirim frame pertama
-                            mainHandler.postDelayed({
-                                if (activeSessionEnabled && activeStreamId == newStreamId && !firstFramesConfirmed) {
-                                    failedModeKeys.add(mode.key)
-                                    if (preferredModeKey == mode.key) {
-                                        preferredModeKey = "AUTO"
-                                        onMessage("OTG tidak kuat ${mode.width}×${mode.height}, beralih ke resolusi stabil")
-                                    }
-                                    val curDev = usbManager.deviceList.values.firstOrNull { isUvcCameraDevice(it) }
-                                    if (curDev != null && usbManager.hasPermission(curDev)) {
-                                        openUvcDevice(curDev, forceReopen = true)
-                                    }
-                                }
-                            }, 2400L)
                         }
                         return
                     }
@@ -807,11 +775,11 @@ class UvcCameraEngine(
     }
 
     private fun buildModeOptionList(modes: List<UvcMode>): List<UvcVideoModeOption> {
-        val list = ArrayList<UvcVideoModeOption>(modes.size + 2)
+        val list = ArrayList<UvcVideoModeOption>(modes.size + 1)
         list.add(
             UvcVideoModeOption(
                 key = "AUTO",
-                label = "AUTO • Jernih Anti-Delay (FHD 30fps)",
+                label = "OTOMATIS BAWAAN KAMERA",
                 width = 0,
                 height = 0,
                 formatType = -1,
@@ -819,22 +787,11 @@ class UvcCameraEngine(
                 nominalFps = 30
             )
         )
-        list.add(
-            UvcVideoModeOption(
-                key = "AUTO_HD",
-                label = "AUTO 5MP/MAKS • Cek Jalur Detail",
-                width = 0,
-                height = 0,
-                formatType = -1,
-                formatName = "AUTO_HD",
-                nominalFps = 15
-            )
-        )
         val seenKeys = HashSet<String>()
-        // Urutkan pilihan manual: resolusi terbesar & MJPEG mulus mudah dipilih
+        // Tampilkan daftar resolusi asli kamera apa adanya dari terbesar ke terkecil (MJPEG di atas)
         val sortedForMenu = modes.sortedWith(
-            compareByDescending<UvcMode> { it.width * it.height }
-                .thenBy { if (it.formatType == UvcNative.FMT_MJPEG) 0 else 1 }
+            compareBy { if (it.formatType == UvcNative.FMT_MJPEG) 0 else 1 }
+                .thenByDescending { it.width * it.height }
                 .thenByDescending { it.nominalFps }
         )
         for (m in sortedForMenu) {
@@ -849,15 +806,10 @@ class UvcCameraEngine(
                     else -> ""
                 }
                 val suffix = if (tag.isNotEmpty()) " $tag" else ""
-                val speedTag = when {
-                    m.nominalFps >= 24 -> " ⚡Mulus"
-                    m.nominalFps < 15 -> " ⚠️Delay"
-                    else -> ""
-                }
                 list.add(
                     UvcVideoModeOption(
                         key = m.key,
-                        label = "${m.width}×${m.height}$suffix • ${m.formatName} ${m.nominalFps}fps$speedTag",
+                        label = "${m.width}×${m.height}$suffix • ${m.formatName} ${m.nominalFps}fps",
                         width = m.width,
                         height = m.height,
                         formatType = m.formatType,
@@ -1140,16 +1092,11 @@ class UvcCameraEngine(
     fun setExposurePercent(pct: Int) {
         exposurePercent = pct.coerceIn(50, 150)
         val conn = usbConnection
-        if (conn != null && activeVcIntf >= 0) {
-            if (activePuId > 0) {
-                val norm = (exposurePercent - 50) / 100f
-                hwBrightnessOk = setDefCenteredPuControl(
-                    conn.fileDescriptor, activeVcIntf, activePuId, PU_BRIGHTNESS_CONTROL, norm, isSigned = true
-                )
-            }
-            if (activeItId > 0) {
-                applyShutterAndFpsLock(conn.fileDescriptor, activeVcIntf, activeItId)
-            }
+        if (conn != null && activeVcIntf >= 0 && activePuId > 0) {
+            val norm = (exposurePercent - 50) / 100f
+            hwBrightnessOk = setDefCenteredPuControl(
+                conn.fileDescriptor, activeVcIntf, activePuId, PU_BRIGHTNESS_CONTROL, norm, isSigned = true
+            )
         }
         rebuildColorMatrix()
     }
@@ -1254,62 +1201,27 @@ class UvcCameraEngine(
     private fun applyHardwareIspSettings(fd: Int, vcIntf: Int, itId: Int, puId: Int) {
         if (vcIntf < 0) return
 
-        // 1. Atur Auto-Exposure Mode terlebih dahulu, BARU kunci Constant FPS (bAutoExposurePriority = 0)
-        // agar firmware Realtek/Lite-On tidak mereset FPS jatuh ke 14-15 FPS!
+        // Hanya dipanggil bila user menekan tombol RESET MURNI ASLI PABRIK:
+        // Kembalikan seluruh register kamera ke setelan otomatis asli bawaan pabrik (tanpa mengunci shutter/FPS!)
         if (itId > 0) {
-            applyShutterAndFpsLock(fd, vcIntf, itId)
+            val itIndex = (itId shl 8) or (vcIntf and 0xFF)
+            restorePuFactoryDefault(fd, itIndex, CT_AE_MODE_CONTROL, 1)
+            restorePuFactoryDefault(fd, itIndex, CT_AE_PRIORITY_CONTROL, 1)
         }
 
         if (puId > 0) {
             val puIndex = (puId shl 8) or (vcIntf and 0xFF)
-            // Frekuensi listrik 50 Hz PLN agar lampu meja bebas kedip
-            UvcNative.nativeControlTransfer(
-                fd, 0x21, REQ_SET_CUR, PU_POWER_LINE_FREQUENCY_CONTROL, puIndex, byteArrayOf(0x01), 1, 120
-            )
-
-            // Aktifkan Auto White Balance asli pabrik kamera agar warna PCB terkunci alami
-            UvcNative.nativeControlTransfer(
-                fd, 0x21, REQ_SET_CUR, PU_WHITE_BALANCE_TEMPERATURE_AUTO_CONTROL, puIndex, byteArrayOf(0x01), 1, 120
-            )
-
-            // WAJIB pulihkan SATURATION (0x0700), GAMMA (0x0900), HUE (0x0600), & GAIN (0x0400) ke nilai asli pabrik (REQ_GET_DEF)
-            // agar warna tidak pernah pucat atau terkunci hitam-putih!
+            restorePuFactoryDefault(fd, puIndex, PU_WHITE_BALANCE_TEMPERATURE_AUTO_CONTROL, 1)
             restorePuFactoryDefault(fd, puIndex, PU_SATURATION_CONTROL, 2)
             restorePuFactoryDefault(fd, puIndex, PU_GAMMA_CONTROL, 2)
             restorePuFactoryDefault(fd, puIndex, PU_HUE_CONTROL, 2)
             restorePuFactoryDefault(fd, puIndex, PU_GAIN_CONTROL, 2)
-
-            // Backlight Compensation: matikan (GET_MIN / 0) saat mode Anti-Silau agar tidak mengangkat kabut putih pucat!
-            // Jika mode standar, gunakan REQ_GET_DEF asli pabrik kamera (bukan memaksa 0x01).
-            val blcBuf = ByteArray(2)
-            if (antiGlareFastMode) {
-                if (UvcNative.nativeControlTransfer(fd, 0xA1, REQ_GET_MIN, PU_BACKLIGHT_COMPENSATION_CONTROL, puIndex, blcBuf, 2, 100) != 2) {
-                    blcBuf[0] = 0x00
-                    blcBuf[1] = 0x00
-                }
-                UvcNative.nativeControlTransfer(fd, 0x21, REQ_SET_CUR, PU_BACKLIGHT_COMPENSATION_CONTROL, puIndex, blcBuf, 2, 120)
-            } else {
-                restorePuFactoryDefault(fd, puIndex, PU_BACKLIGHT_COMPENSATION_CONTROL, 2)
-            }
-
-            // Pada posisi default (Tajam 50%, Kontras 100%, Cahaya 100%), tulis persis nilai REQ_GET_DEF asli pabrik!
-            hwSharpnessOk = setDefCenteredPuControl(fd, vcIntf, puId, PU_SHARPNESS_CONTROL, sharpnessPercent / 100f, isSigned = false)
-            hwContrastOk = setDefCenteredPuControl(fd, vcIntf, puId, PU_CONTRAST_CONTROL, (contrastPercent - 50) / 100f, isSigned = false)
-            hwBrightnessOk = setDefCenteredPuControl(fd, vcIntf, puId, PU_BRIGHTNESS_CONTROL, (exposurePercent - 50) / 100f, isSigned = true)
+            restorePuFactoryDefault(fd, puIndex, PU_BACKLIGHT_COMPENSATION_CONTROL, 2)
+            restorePuFactoryDefault(fd, puIndex, PU_SHARPNESS_CONTROL, 2)
+            restorePuFactoryDefault(fd, puIndex, PU_CONTRAST_CONTROL, 2)
+            restorePuFactoryDefault(fd, puIndex, PU_BRIGHTNESS_CONTROL, 2)
         }
         rebuildColorMatrix()
-    }
-
-    private fun applyShutterAndFpsLock(fd: Int, vcIntf: Int, itId: Int) {
-        if (itId <= 0 || vcIntf < 0) return
-        val itIndex = (itId shl 8) or (vcIntf and 0xFF)
-        // Utamakan Auto Mode standar (0x02), fallback ke Aperture Priority (0x08) hanya bila 0x02 ditolak
-        if (UvcNative.nativeControlTransfer(fd, 0x21, REQ_SET_CUR, CT_AE_MODE_CONTROL, itIndex, byteArrayOf(0x02), 1, 100) < 0) {
-            UvcNative.nativeControlTransfer(fd, 0x21, REQ_SET_CUR, CT_AE_MODE_CONTROL, itIndex, byteArrayOf(0x08), 1, 100)
-        }
-        // Kirim bAutoExposurePriority = 0 SETELAH AE_MODE agar FPS tetap mulus 30 FPS (tidak anjlok ke 14-15 FPS)
-        val aePrio = byteArrayOf(if (antiGlareFastMode) 0x00 else 0x01)
-        UvcNative.nativeControlTransfer(fd, 0x21, REQ_SET_CUR, CT_AE_PRIORITY_CONTROL, itIndex, aePrio, 1, 120)
     }
 
     private fun restorePuFactoryDefault(fd: Int, puIndex: Int, controlSelector: Int, len: Int): Boolean {

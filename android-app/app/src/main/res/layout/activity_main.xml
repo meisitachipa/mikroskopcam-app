@@ -489,7 +489,8 @@
                     android:text="ANTI-DELAY 30FPS &amp; ANTI-KABUT: ON"
                     android:textColor="#E0F2FE"
                     android:textSize="9.5sp"
-                    android:textStyle="bold" />
+                    android:textStyle="bold"
+                    android:visibility="gone" />
 
                 <TextView
                     android:id="@+id/btnPcbColorFilter"

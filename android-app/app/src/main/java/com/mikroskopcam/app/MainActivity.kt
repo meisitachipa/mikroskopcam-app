@@ -652,9 +652,9 @@ class MainActivity : AppCompatActivity() {
                 }
                 UvcConnPhase.CONNECTING -> {
                     binding.usbRadarView.accentColor = Color.parseColor("#34D399")
-                    binding.txtUsbScanTitle.text = "MEMBUKA STREAM RESOLUSI TINGGI..."
+                    binding.txtUsbScanTitle.text = "MEMBUKA TAMPILAN KAMERA USB..."
                     binding.txtUsbScanSub.text = status.detailMessage
-                    binding.txtUsbScanStep.text = "[UVC-ISP] Mengunci resolusi maksimal & anti-delay..."
+                    binding.txtUsbScanStep.text = "[USB-UVC] Membuka stream bawaan asli kamera..."
                     binding.txtUsbScanStep.setTextColor(Color.parseColor("#6EE7B7"))
                 }
                 UvcConnPhase.RECONNECTING -> {

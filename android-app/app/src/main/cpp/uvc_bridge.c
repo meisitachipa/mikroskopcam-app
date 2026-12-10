@@ -220,7 +220,7 @@ static size_t prepare_mjpeg_frame(const uint8_t *src, size_t len, uint8_t *dst, 
     if (jpg_len < 64) return 0;
 
     int found_eoi = 0;
-    size_t tail_scan = jpg_len > 64 ? 64 : jpg_len - 2;
+    size_t tail_scan = jpg_len > 2 ? (jpg_len - 2) : 0;
     for (size_t back = 2; back <= tail_scan; back++) {
         size_t pos = jpg_len - back;
         if (jpg[pos] == 0xFF && jpg[pos + 1] == 0xD9) {
@@ -496,11 +496,11 @@ static void *uvc_stream_thread(void *arg) {
             if (errno == EINTR || errno == EAGAIN) continue;
             if (!ctx->running) break;
             err_streak++;
-            if (errno == ENODEV || errno == ESHUTDOWN || errno == EBADF || err_streak > 80) {
+            if (errno == ENODEV || errno == ESHUTDOWN || errno == EBADF || err_streak > 450) {
                 disconnected = 1;
                 break;
             }
-            usleep(1200);
+            usleep(1500);
             continue;
         }
         err_streak = 0;
