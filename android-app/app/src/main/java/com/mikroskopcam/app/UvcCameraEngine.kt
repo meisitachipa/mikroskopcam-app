@@ -790,7 +790,7 @@ class UvcCameraEngine(
         val seenKeys = HashSet<String>()
         // Tampilkan daftar resolusi asli kamera apa adanya dari terbesar ke terkecil (MJPEG di atas)
         val sortedForMenu = modes.sortedWith(
-            compareBy { if (it.formatType == UvcNative.FMT_MJPEG) 0 else 1 }
+            compareBy<UvcMode> { if (it.formatType == UvcNative.FMT_MJPEG) 0 else 1 }
                 .thenByDescending { it.width * it.height }
                 .thenByDescending { it.nominalFps }
         )
