@@ -1,9 +1,12 @@
 package com.mikroskopcam.app
 
 import android.content.Context
+import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Matrix
 import android.graphics.Paint
+import android.graphics.Rect
 import android.graphics.Typeface
 import android.util.AttributeSet
 import android.view.View
@@ -27,8 +30,15 @@ class CrosshairOverlayView @JvmOverloads constructor(
     @Volatile private var mbrLive: Boolean = false
     @Volatile private var mbrLiveX: Float = -1f
     @Volatile private var mbrLiveY: Float = -1f
+    @Volatile private var mbrHeatmapBmp: Bitmap? = null
+
+    private val matrixLock = Any()
+    private val mbrViewMatrix = Matrix()
+    private val viewFullRect = Rect()
 
     private val dp = resources.displayMetrics.density
+
+    private val heatmapPaint = Paint(Paint.FILTER_BITMAP_FLAG)
 
     private val linePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.argb(145, 250, 204, 21)
@@ -80,15 +90,10 @@ class CrosshairOverlayView @JvmOverloads constructor(
         lockY: Float,
         live: Boolean,
         liveX: Float,
-        liveY: Float
+        liveY: Float,
+        heatmapBmp: Bitmap?,
+        viewTransform: Matrix?
     ) {
-        val changed = (mbrActive != active) ||
-            (mbrLocked != locked) ||
-            (mbrLive != live) ||
-            (kotlin.math.abs(mbrLockX - lockX) > 0.5f) ||
-            (kotlin.math.abs(mbrLockY - lockY) > 0.5f) ||
-            (kotlin.math.abs(mbrLiveX - liveX) > 0.5f) ||
-            (kotlin.math.abs(mbrLiveY - liveY) > 0.5f)
         mbrActive = active
         mbrLocked = locked
         mbrLockX = lockX
@@ -96,9 +101,13 @@ class CrosshairOverlayView @JvmOverloads constructor(
         mbrLive = live
         mbrLiveX = liveX
         mbrLiveY = liveY
-        if (changed) {
-            postInvalidateOnAnimation()
+        mbrHeatmapBmp = if (active) heatmapBmp else null
+        if (viewTransform != null) {
+            synchronized(matrixLock) {
+                mbrViewMatrix.set(viewTransform)
+            }
         }
+        postInvalidateOnAnimation()
     }
 
     override fun onDraw(canvas: Canvas) {
@@ -107,6 +116,19 @@ class CrosshairOverlayView @JvmOverloads constructor(
 
         val w = width.toFloat()
         val h = height.toFloat()
+
+        if (mbrActive) {
+            val hm = mbrHeatmapBmp
+            if (hm != null && !hm.isRecycled) {
+                viewFullRect.set(0, 0, width, height)
+                canvas.save()
+                synchronized(matrixLock) {
+                    canvas.concat(mbrViewMatrix)
+                }
+                canvas.drawBitmap(hm, null, viewFullRect, heatmapPaint)
+                canvas.restore()
+            }
+        }
 
         if (gridMode != 0) {
             val cx = w / 2f
@@ -143,7 +165,6 @@ class CrosshairOverlayView @JvmOverloads constructor(
                 val rOut = dp * 19f
                 val gap = dp * 9f
                 val tick = dp * 27f
-                // Lubang tengah dibiarkan bening agar kapasitor SMD kecil yang konslet tetap terlihat jelas!
                 canvas.drawCircle(mbrLockX, mbrLockY, rOut, mbrOuterPaint)
                 canvas.drawLine(mbrLockX - tick, mbrLockY, mbrLockX - gap, mbrLockY, mbrInnerPaint)
                 canvas.drawLine(mbrLockX + gap, mbrLockY, mbrLockX + tick, mbrLockY, mbrInnerPaint)

@@ -236,8 +236,8 @@ class MainActivity : AppCompatActivity() {
             onStatusChanged = { st -> onUvcStatusUpdated(st) },
             onMessage = { msg -> showTopNotice(msg) }
         )
-        uvcEngine.onMbrOverlayUpdate = { active, locked, lockX, lockY, live, liveX, liveY ->
-            binding.crosshairView.updateMbrTarget(active, locked, lockX, lockY, live, liveX, liveY)
+        uvcEngine.onMbrOverlayUpdate = { active, locked, lockX, lockY, live, liveX, liveY, hmBmp, viewMat ->
+            binding.crosshairView.updateMbrTarget(active, locked, lockX, lockY, live, liveX, liveY, hmBmp, viewMat)
         }
         uvcEngine.setInitialPreferences(
             modeKey = savedUvcModeKey,

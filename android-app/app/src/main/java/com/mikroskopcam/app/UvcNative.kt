@@ -59,16 +59,9 @@ object UvcNative {
     external fun nativeSharpenBitmap(bitmap: Bitmap, strength: Int)
 
     @JvmStatic
-    external fun nativeCalibrateOpticalBitmap(
-        bitmap: Bitmap,
-        antiRedPercent: Int,
-        saturationPercent: Int,
-        dehazeLevel: Int
-    )
-
-    @JvmStatic
-    external fun nativeProcessMbrThermal(
-        bitmap: Bitmap,
+    external fun nativeDetectMbrOverlay(
+        srcBitmap: Bitmap,
+        overlay160x120: Bitmap,
         resetBaseline: Boolean,
         sensitivityPercent: Int,
         outInfo: FloatArray

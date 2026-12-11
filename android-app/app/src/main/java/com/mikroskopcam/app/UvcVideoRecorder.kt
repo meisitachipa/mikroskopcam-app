@@ -3,6 +3,8 @@ package com.mikroskopcam.app
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
+import android.graphics.ColorMatrix
+import android.graphics.ColorMatrixColorFilter
 import android.graphics.Paint
 import android.graphics.Rect
 import android.media.MediaCodec
@@ -13,13 +15,6 @@ import android.os.Build
 import android.os.SystemClock
 import java.util.concurrent.atomic.AtomicBoolean
 
-/**
- * Perekam Video Hardware H.264 (.mp4) langsung via MediaCodec + MediaMuxer + Native C YUV420.
- * Mengatasi 2 masalah MediaRecorder Surface di HP MediaTek/Samsung (mis. Galaxy A32 Helio G80):
- *  1) Resolusi 5MP (2592x1944) otomatis diskalakan proporsional ke batas aman encoder H.264 (1440x1080 / 1280x960 / 1080p).
- *  2) Tidak memakai Surface.lockCanvas(null) yang ditolak gralloc HW_VIDEO_ENCODER (0 frame),
- *     melainkan mengisi langsung Image YUV_420_888 hardware encoder lewat Native C berkecepatan tinggi.
- */
 class UvcVideoRecorder(private val context: Context) {
 
     @Volatile
@@ -41,9 +36,15 @@ class UvcVideoRecorder(private val context: Context) {
 
     private var writeBmp: Bitmap? = null
     private var encodeBmp: Bitmap? = null
+    private var filteredBmp: Bitmap? = null
     private var writeCanvas: Canvas? = null
+    private var filteredCanvas: Canvas? = null
     private val dstRect = Rect()
-    private val scalePaint = Paint(Paint.FILTER_BITMAP_FLAG)
+    private val workerFilterPaint = Paint(Paint.FILTER_BITMAP_FLAG)
+    private val workerOverlayPaint = Paint(Paint.FILTER_BITMAP_FLAG)
+
+    private var pendingColorMatrix: ColorMatrix? = null
+    private var pendingMbrOverlay: Bitmap? = null
 
     @Volatile
     private var hasNewFrame: Boolean = false
@@ -61,7 +62,8 @@ class UvcVideoRecorder(private val context: Context) {
         rotationDeg: Int,
         mirrorX: Boolean,
         initialBitmap: Bitmap?,
-        initialColorPaint: Paint?
+        initialColorMatrix: ColorMatrix?,
+        initialMbrOverlay: Bitmap?
     ): Boolean {
         synchronized(stateLock) {
             if (isRecording) return false
@@ -133,7 +135,9 @@ class UvcVideoRecorder(private val context: Context) {
             dstRect.set(0, 0, chosenW, chosenH)
             writeBmp = Bitmap.createBitmap(chosenW, chosenH, Bitmap.Config.ARGB_8888)
             encodeBmp = Bitmap.createBitmap(chosenW, chosenH, Bitmap.Config.ARGB_8888)
+            filteredBmp = Bitmap.createBitmap(chosenW, chosenH, Bitmap.Config.ARGB_8888)
             writeCanvas = Canvas(writeBmp!!)
+            filteredCanvas = Canvas(filteredBmp!!)
 
             codec = startedCodec
             muxer = createdMuxer
@@ -146,43 +150,50 @@ class UvcVideoRecorder(private val context: Context) {
             isRecording = true
 
             val worker = Thread({ runEncodeLoop() }, "MikroskopVideoEncoder").apply {
-                priority = Thread.NORM_PRIORITY + 1
+                priority = Thread.NORM_PRIORITY
                 start()
             }
             encoderThread = worker
         }
 
         if (initialBitmap != null && !initialBitmap.isRecycled) {
-            submitFrame(initialBitmap, initialColorPaint, mirrorX)
+            submitFrame(initialBitmap, initialColorMatrix, initialMbrOverlay, mirrorX)
         }
         return true
     }
 
-    fun submitFrame(srcBmp: Bitmap, colorFilterPaint: Paint?, mirrorX: Boolean) {
+    fun submitFrame(
+        srcBmp: Bitmap,
+        colorMatrix: ColorMatrix?,
+        mbrOverlay: Bitmap?,
+        mirrorX: Boolean
+    ) {
         if (!isRecording || stopRequested || srcBmp.isRecycled) return
         val nowNs = SystemClock.elapsedRealtimeNanos()
-        if (lastSubmitNs != 0L && (nowNs - lastSubmitNs) < 31_000_000L) return
+        if (lastSubmitNs != 0L && (nowNs - lastSubmitNs) < 32_000_000L) return
         if (!busyCopying.compareAndSet(false, true)) return
 
         try {
             val wb = writeBmp
             val wc = writeCanvas
             if (wb != null && wc != null && !wb.isRecycled) {
-                val p = colorFilterPaint ?: scalePaint
+                // Salin mentah super cepat (< 1ms) TANPA ColorFilter di thread kamera agar preview tetap 30.0 FPS!
                 val rot90or270 = (encRotationDeg == 90 || encRotationDeg == 270)
                 if (mirrorX && rot90or270) {
                     wc.save()
                     wc.scale(1f, -1f, encWidth / 2f, encHeight / 2f)
-                    wc.drawBitmap(srcBmp, null, dstRect, p)
+                    wc.drawBitmap(srcBmp, null, dstRect, null)
                     wc.restore()
                 } else {
-                    wc.drawBitmap(srcBmp, null, dstRect, p)
+                    wc.drawBitmap(srcBmp, null, dstRect, null)
                 }
                 synchronized(frameSignal) {
                     val tmp = writeBmp
                     writeBmp = encodeBmp
                     encodeBmp = tmp
                     writeCanvas = writeBmp?.let { Canvas(it) }
+                    pendingColorMatrix = colorMatrix
+                    pendingMbrOverlay = mbrOverlay
                     mirrorHorizontal = mirrorX && !rot90or270
                     hasNewFrame = true
                     lastSubmitNs = nowNs
@@ -240,10 +251,15 @@ class UvcVideoRecorder(private val context: Context) {
             }
 
             writeCanvas = null
+            filteredCanvas = null
+            pendingColorMatrix = null
+            pendingMbrOverlay = null
             try { writeBmp?.recycle() } catch (_: Exception) {}
             try { encodeBmp?.recycle() } catch (_: Exception) {}
+            try { filteredBmp?.recycle() } catch (_: Exception) {}
             writeBmp = null
             encodeBmp = null
+            filteredBmp = null
         }
 
         GallerySaver.finalizeVideoTarget(context, targetToFinalize, keepFile = savedOk)
@@ -262,6 +278,8 @@ class UvcVideoRecorder(private val context: Context) {
             var frameReady = false
             var shouldExit = false
             var mir = false
+            var cm: ColorMatrix? = null
+            var ovBmp: Bitmap? = null
 
             synchronized(frameSignal) {
                 if (!hasNewFrame && !stopRequested) {
@@ -273,14 +291,42 @@ class UvcVideoRecorder(private val context: Context) {
                     hasNewFrame = false
                     frameReady = true
                     mir = mirrorHorizontal
+                    cm = pendingColorMatrix
+                    ovBmp = pendingMbrOverlay
                 } else if (stopRequested) {
                     shouldExit = true
                 }
             }
 
             if (frameReady) {
-                val bmp = encodeBmp
-                if (bmp != null && !bmp.isRecycled) {
+                val rawStage = encodeBmp
+                if (rawStage != null && !rawStage.isRecycled) {
+                    val bmpToEncode: Bitmap = if (cm != null || (ovBmp != null && !ovBmp!!.isRecycled)) {
+                        val fb = filteredBmp
+                        val fc = filteredCanvas
+                        if (fb != null && fc != null && !fb.isRecycled) {
+                            workerFilterPaint.colorFilter = if (cm != null) ColorMatrixColorFilter(cm!!) else null
+                            fc.drawBitmap(rawStage, 0f, 0f, workerFilterPaint)
+                            val ov = ovBmp
+                            if (ov != null && !ov.isRecycled) {
+                                val rot90or270 = (encRotationDeg == 90 || encRotationDeg == 270)
+                                if ((mirrorHorizontal || mir) && rot90or270) {
+                                    fc.save()
+                                    fc.scale(1f, -1f, encWidth / 2f, encHeight / 2f)
+                                    fc.drawBitmap(ov, null, dstRect, workerOverlayPaint)
+                                    fc.restore()
+                                } else {
+                                    fc.drawBitmap(ov, null, dstRect, workerOverlayPaint)
+                                }
+                            }
+                            fb
+                        } else {
+                            rawStage
+                        }
+                    } else {
+                        rawStage
+                    }
+
                     try {
                         val inIdx = activeCodec.dequeueInputBuffer(20_000L)
                         if (inIdx >= 0) {
@@ -295,7 +341,7 @@ class UvcVideoRecorder(private val context: Context) {
                                     val planes = img.planes
                                     if (planes.size >= 3) {
                                         val written = UvcNative.nativeBitmapToYuv420Planes(
-                                            bmp,
+                                            bmpToEncode,
                                             planes[0].buffer,
                                             planes[0].rowStride,
                                             planes[1].buffer,
@@ -312,7 +358,6 @@ class UvcVideoRecorder(private val context: Context) {
                                     try { img.close() } catch (_: Exception) {}
                                 }
                             } else {
-                                // Fallback perangkat API 21 lawas bila getInputImage mengembalikan null
                                 val inBuf = activeCodec.getInputBuffer(inIdx)
                                 if (inBuf != null) {
                                     val ySize = encWidth * encHeight
@@ -327,7 +372,7 @@ class UvcVideoRecorder(private val context: Context) {
                                         val vSlice = inBuf.slice()
                                         inBuf.clear()
                                         val written = UvcNative.nativeBitmapToYuv420Planes(
-                                            bmp, ySlice, encWidth, uSlice, vSlice, encWidth / 2, 1, encWidth, encHeight, mir
+                                            bmpToEncode, ySlice, encWidth, uSlice, vSlice, encWidth / 2, 1, encWidth, encHeight, mir
                                         )
                                         if (written > 0) queuedBytes = ySize + uvSize * 2
                                     }
@@ -423,13 +468,11 @@ class UvcVideoRecorder(private val context: Context) {
         val list = ArrayList<Pair<Int, Int>>(6)
 
         if (ratio100 >= 155) {
-            // Rasio 16:9 (misal 1920x1080, 1280x720)
             if (w >= 1920) list.add(1920 to 1080)
             if (w >= 1280) list.add(1280 to 720)
             list.add(848 to 480)
             list.add(640 to 368)
         } else {
-            // Rasio 4:3 / 5:4 (misal 2592x1944 5MP, 1600x1200, 1280x1024, 1024x768, 640x480)
             if (w >= 1440) list.add(1440 to 1080)
             if (w >= 1280) list.add(1280 to 960)
             if (w >= 960) list.add(960 to 720)
