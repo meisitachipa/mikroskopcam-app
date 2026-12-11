@@ -84,6 +84,9 @@ class MainActivity : AppCompatActivity() {
     private var savedSharpness = 50
     private var savedContrast = 100
     private var savedUsbExposure = 100
+    private var savedAntiRed = 75
+    private var savedSaturation = 138
+    private var savedMbrSens = 68
     private var savedAntiGlare = true
     private var savedUsbFitMode = false
     private var savedColorFilterOrd = 0
@@ -233,6 +236,9 @@ class MainActivity : AppCompatActivity() {
             onStatusChanged = { st -> onUvcStatusUpdated(st) },
             onMessage = { msg -> showTopNotice(msg) }
         )
+        uvcEngine.onMbrOverlayUpdate = { active, locked, lockX, lockY, live, liveX, liveY ->
+            binding.crosshairView.updateMbrTarget(active, locked, lockX, lockY, live, liveX, liveY)
+        }
         uvcEngine.setInitialPreferences(
             modeKey = savedUvcModeKey,
             sharpness = savedSharpness,
@@ -240,7 +246,10 @@ class MainActivity : AppCompatActivity() {
             exposure = savedUsbExposure,
             antiGlare = savedAntiGlare,
             fitMode = savedUsbFitMode,
-            colorFilter = PcbColorFilter.values().getOrElse(savedColorFilterOrd) { PcbColorFilter.REAL_NATURAL }
+            colorFilter = PcbColorFilter.values().getOrElse(savedColorFilterOrd) { PcbColorFilter.EYE_CALIBRATED },
+            antiRed = savedAntiRed,
+            saturation = savedSaturation,
+            mbrSensitivity = savedMbrSens
         )
 
         setupHomeHub()
@@ -432,6 +441,9 @@ class MainActivity : AppCompatActivity() {
 
         when (workspace) {
             WorkspaceMode.USB_MICROSCOPE -> {
+                if (uvcEngine.mbrThermalMode) {
+                    uvcEngine.setMbrThermalMode(false)
+                }
                 uvcEngine.stop()
                 usbController.stop()
             }
@@ -475,17 +487,20 @@ class MainActivity : AppCompatActivity() {
                 binding.arduinoTerminalOverlay.visibility = View.GONE
                 binding.cameraPreview.visibility = View.GONE
                 binding.hpExclusiveGroup.visibility = View.GONE
+                binding.cardMbrDetector.visibility = View.VISIBLE
                 binding.txtRightSidebarTitle.text = "ALAT MIKROSKOP USB"
 
                 binding.uvcPreview.visibility = View.VISIBLE
                 binding.touchOverlay.visibility = View.VISIBLE
                 binding.bottomBadgesRow.visibility = View.VISIBLE
                 binding.crosshairView.gridMode = gridModeState
-                binding.crosshairView.visibility = if (gridModeState > 0) View.VISIBLE else View.GONE
+                binding.crosshairView.visibility =
+                    if (gridModeState > 0 || uvcEngine.mbrThermalMode) View.VISIBLE else View.GONE
 
                 syncZoomReadoutUi()
                 syncFitFillTileUi()
                 syncMirrorTileUi()
+                syncMbrUi()
 
                 // Tampilkan pemindai radar elegan terlebih dahulu sampai stream UVC masuk
                 binding.usbScannerOverlay.alpha = 1f
@@ -507,6 +522,7 @@ class MainActivity : AppCompatActivity() {
                 binding.leftUsbSidebar.visibility = View.GONE
 
                 binding.hpExclusiveGroup.visibility = View.VISIBLE
+                binding.cardMbrDetector.visibility = View.GONE
                 binding.txtRightSidebarTitle.text = "ALAT KAMERA HP"
 
                 binding.cameraPreview.alpha = 0f
@@ -944,7 +960,8 @@ class MainActivity : AppCompatActivity() {
             syncIspControlsUi()
             savePrefs()
             val msg = when (next) {
-                PcbColorFilter.REAL_NATURAL -> "WARNA: ASLI REAL KAMERA"
+                PcbColorFilter.EYE_CALIBRATED -> "WARNA: NATURAL MATA PCB (ANTI-MERAH)"
+                PcbColorFilter.REAL_NATURAL -> "WARNA: MENTAH ASLI KAMERA"
                 PcbColorFilter.MONO_CONTRAST -> "WARNA: HITAM-PUTIH KONTRAS TIMAH"
                 PcbColorFilter.INVERT_TRACE -> "WARNA: NEGATIF CEK JALUR"
             }
@@ -972,17 +989,37 @@ class MainActivity : AppCompatActivity() {
             savePrefs()
         })
 
+        binding.seekAntiRed.setOnSeekBarChangeListener(simpleSeek { p ->
+            savedAntiRed = p
+            binding.valAntiRed.text = "$savedAntiRed%"
+            uvcEngine.setAntiRedPercent(savedAntiRed)
+            savedColorFilterOrd = uvcEngine.pcbColorFilter.ordinal
+            syncIspControlsUi()
+            savePrefs()
+        })
+
+        binding.seekSaturation.setOnSeekBarChangeListener(simpleSeek { p ->
+            savedSaturation = 50 + p
+            binding.valSaturation.text = "$savedSaturation%"
+            uvcEngine.setSaturationPercent(savedSaturation)
+            savedColorFilterOrd = uvcEngine.pcbColorFilter.ordinal
+            syncIspControlsUi()
+            savePrefs()
+        })
+
         binding.btnResetIsp.setOnClickListener {
             uvcEngine.resetImageTuning()
             uvcEngine.resetPan()
             savedSharpness = uvcEngine.sharpnessPercent
             savedContrast = uvcEngine.contrastPercent
             savedUsbExposure = uvcEngine.exposurePercent
+            savedAntiRed = uvcEngine.antiRedPercent
+            savedSaturation = uvcEngine.saturationPercent
             savedAntiGlare = uvcEngine.antiGlareFastMode
             savedColorFilterOrd = uvcEngine.pcbColorFilter.ordinal
             syncIspControlsUi()
             savePrefs()
-            showTopNotice("100% Murni Asli Pabrik Kamera dipulihkan")
+            showTopNotice("Standar Warna Mata PCB & Kamera dipulihkan")
         }
 
         // Lipat / Buka bagian Motor USB Nano
@@ -1106,6 +1143,10 @@ class MainActivity : AppCompatActivity() {
         binding.valContrast.text = "$savedContrast%"
         binding.seekUsbExposure.progress = (savedUsbExposure - 50).coerceIn(0, 100)
         binding.valUsbExposure.text = "$savedUsbExposure%"
+        binding.seekAntiRed.progress = savedAntiRed.coerceIn(0, 100)
+        binding.valAntiRed.text = "$savedAntiRed%"
+        binding.seekSaturation.progress = (savedSaturation - 50).coerceIn(0, 130)
+        binding.valSaturation.text = "$savedSaturation%"
 
         binding.btnAntiGlare.setBackgroundResource(
             if (savedAntiGlare) R.drawable.bg_tile_active else R.drawable.bg_seg_container
@@ -1116,7 +1157,7 @@ class MainActivity : AppCompatActivity() {
         binding.btnAntiGlare.text =
             if (savedAntiGlare) "ANTI-DELAY 30FPS & ANTI-KABUT: ON" else "ANTI-DELAY 30FPS & ANTI-KABUT: OFF"
 
-        val filterMode = PcbColorFilter.values().getOrElse(savedColorFilterOrd) { PcbColorFilter.REAL_NATURAL }
+        val filterMode = PcbColorFilter.values().getOrElse(savedColorFilterOrd) { PcbColorFilter.EYE_CALIBRATED }
         val isFiltered = filterMode != PcbColorFilter.REAL_NATURAL
         binding.btnPcbColorFilter.setBackgroundResource(
             if (isFiltered) R.drawable.bg_tile_active else R.drawable.bg_seg_container
@@ -1125,7 +1166,8 @@ class MainActivity : AppCompatActivity() {
             Color.parseColor(if (isFiltered) "#E0F2FE" else "#E2E8F0")
         )
         binding.btnPcbColorFilter.text = when (filterMode) {
-            PcbColorFilter.REAL_NATURAL -> "WARNA: ASLI REAL KAMERA"
+            PcbColorFilter.EYE_CALIBRATED -> "WARNA: NATURAL MATA PCB"
+            PcbColorFilter.REAL_NATURAL -> "WARNA: MENTAH ASLI KAMERA"
             PcbColorFilter.MONO_CONTRAST -> "WARNA: HITAM-PUTIH TIMAH"
             PcbColorFilter.INVERT_TRACE -> "WARNA: NEGATIF JALUR"
         }
@@ -1162,6 +1204,30 @@ class MainActivity : AppCompatActivity() {
                 stopVideoRecording()
             }
         }
+
+        binding.btnMbrThermal.setOnClickListener {
+            val active = uvcEngine.toggleMbrThermalMode()
+            syncMbrUi()
+            syncGridTileUi()
+            updateHudBar()
+            showTopNotice(
+                if (active) "MODE DETEKSI MBR AKTIF — Diamkan PCB & tembak MBR"
+                else "MODE DETEKSI MBR MATI"
+            )
+        }
+
+        binding.btnMbrReset.setOnClickListener {
+            uvcEngine.resetMbrHotspot()
+            setRightSidebarOpen(false)
+            showTopNotice("BIDIK MBR DIRESET — Siap deteksi titik panas baru")
+        }
+
+        binding.seekMbrSens.setOnSeekBarChangeListener(simpleSeek { p ->
+            savedMbrSens = 10 + p
+            binding.valMbrSens.text = "$savedMbrSens%"
+            uvcEngine.setMbrSensitivity(savedMbrSens)
+            savePrefs()
+        })
 
         // Kontrol Zoom Layar dengan tombol [ - ] dan [ + ] (tanpa bar volume!)
         bindHoldStepperButton(
@@ -1378,9 +1444,25 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
+    private fun syncMbrUi() {
+        val active = ::uvcEngine.isInitialized && uvcEngine.mbrThermalMode
+        binding.btnMbrThermal.setBackgroundResource(
+            if (active) R.drawable.bg_rec_active else R.drawable.bg_seg_container
+        )
+        binding.btnMbrThermal.setTextColor(
+            Color.parseColor(if (active) "#FEF08A" else "#FCA5A5")
+        )
+        binding.btnMbrThermal.text = if (active) "DETEKSI MBR: ON" else "DETEKSI MBR: OFF"
+        binding.btnMbrReset.visibility = if (active) View.VISIBLE else View.GONE
+        binding.mbrSubPanel.visibility = if (active) View.VISIBLE else View.GONE
+        binding.seekMbrSens.progress = (savedMbrSens - 10).coerceIn(0, 90)
+        binding.valMbrSens.text = "$savedMbrSens%"
+    }
+
     private fun syncGridTileUi() {
         binding.crosshairView.gridMode = gridModeState
-        val shouldShow = gridModeState > 0 &&
+        val mbrOn = workspace == WorkspaceMode.USB_MICROSCOPE && ::uvcEngine.isInitialized && uvcEngine.mbrThermalMode
+        val shouldShow = (gridModeState > 0 || mbrOn) &&
             (workspace == WorkspaceMode.USB_MICROSCOPE || workspace == WorkspaceMode.PHONE_CAMERA)
         binding.crosshairView.visibility = if (shouldShow) View.VISIBLE else View.GONE
         binding.btnGrid.setBackgroundResource(
@@ -1774,10 +1856,15 @@ class MainActivity : AppCompatActivity() {
         } else {
             ""
         }
+        val mbrPart = if (workspace == WorkspaceMode.USB_MICROSCOPE && ::uvcEngine.isInitialized && uvcEngine.mbrThermalMode) {
+            " │ MBR"
+        } else {
+            ""
+        }
         val hpV = String.format(Locale.US, "%.2fV", batt.voltageV)
         val hpTemp = String.format(Locale.US, "%.0f°C", batt.tempC)
 
-        binding.hudRightText.text = "$zoomTxt$rotPart$nanoPart │ $hpV $hpTemp ${batt.percent}%"
+        binding.hudRightText.text = "$zoomTxt$rotPart$mbrPart$nanoPart │ $hpV $hpTemp ${batt.percent}%"
     }
 
     // ==================== PREFERENSI PERMANEN ====================
@@ -1788,9 +1875,13 @@ class MainActivity : AppCompatActivity() {
         savedSharpness = sp.getInt("uvc_sharpness_v4", 50).coerceIn(0, 100)
         savedContrast = sp.getInt("uvc_contrast_v4", 100).coerceIn(50, 150)
         savedUsbExposure = sp.getInt("uvc_exposure_v4", 100).coerceIn(50, 150)
+        savedAntiRed = sp.getInt("uvc_anti_red_v5", 75).coerceIn(0, 100)
+        savedSaturation = sp.getInt("uvc_saturation_v5", 138).coerceIn(50, 180)
+        savedMbrSens = sp.getInt("uvc_mbr_sens_v5", 68).coerceIn(10, 100)
         savedAntiGlare = sp.getBoolean("uvc_anti_glare_v4", true)
         savedUsbFitMode = sp.getBoolean("uvc_fit_mode_v2", false)
-        savedColorFilterOrd = sp.getInt("uvc_color_filter_v4", 0).coerceIn(0, 2)
+        savedColorFilterOrd = sp.getInt("uvc_color_filter_v5", PcbColorFilter.EYE_CALIBRATED.ordinal)
+            .coerceIn(0, PcbColorFilter.values().lastIndex)
         gridModeState = sp.getInt("grid_mode_v4", 0).coerceIn(0, 2)
 
         speedZoom = sp.getInt("speed_zoom", 45).coerceIn(1, 100)
@@ -1819,9 +1910,12 @@ class MainActivity : AppCompatActivity() {
             .putInt("uvc_sharpness_v4", savedSharpness)
             .putInt("uvc_contrast_v4", savedContrast)
             .putInt("uvc_exposure_v4", savedUsbExposure)
+            .putInt("uvc_anti_red_v5", savedAntiRed)
+            .putInt("uvc_saturation_v5", savedSaturation)
+            .putInt("uvc_mbr_sens_v5", savedMbrSens)
             .putBoolean("uvc_anti_glare_v4", savedAntiGlare)
             .putBoolean("uvc_fit_mode_v2", savedUsbFitMode)
-            .putInt("uvc_color_filter_v4", savedColorFilterOrd)
+            .putInt("uvc_color_filter_v5", savedColorFilterOrd)
             .putInt("grid_mode_v4", gridModeState)
             .putInt("speed_zoom", speedZoom)
             .putInt("speed_focus", speedFocus)

@@ -924,3 +924,628 @@ Java_com_mikroskopcam_app_UvcNative_nativeSharpenBitmap(
     pthread_mutex_unlock(&g_sharpen_mtx);
     AndroidBitmap_unlockPixels(env, bitmap);
 }
+
+/* ============================================================================
+ * 1. KALIBRASI WARNA OPTIK MATA (Anti-Merah Radial + Proteksi Perak + De-Haze)
+ *    Menetralkan lens-shading merah bawaan sensor laptop (mis. ThinkPad Helix)
+ *    tanpa membuat kaleng perak / timah putih berubah kebiruan (cyan).
+ * ============================================================================ */
+JNIEXPORT void JNICALL
+Java_com_mikroskopcam_app_UvcNative_nativeCalibrateOpticalBitmap(
+    JNIEnv *env, jclass clazz, jobject bitmap,
+    jint antiRedPercent, jint saturationPercent, jint dehazeLevel
+) {
+    (void)clazz;
+    if (bitmap == NULL) return;
+    int ar = (int)antiRedPercent;
+    int sat = (int)saturationPercent;
+    int dh = (int)dehazeLevel;
+    if (ar < 0) ar = 0;
+    if (ar > 100) ar = 100;
+    if (sat < 0) sat = 0;
+    if (sat > 220) sat = 220;
+    if (dh < 0) dh = 0;
+    if (dh > 40) dh = 40;
+
+    if (ar == 0 && sat == 100 && dh == 0) return;
+
+    AndroidBitmapInfo info;
+    if (AndroidBitmap_getInfo(env, bitmap, &info) != ANDROID_BITMAP_RESULT_SUCCESS) return;
+    if (info.format != ANDROID_BITMAP_FORMAT_RGBA_8888) return;
+    int w = (int)info.width;
+    int h = (int)info.height;
+    if (w < 8 || h < 8 || w > 4096 || h > 4096) return;
+
+    void *pixels = NULL;
+    if (AndroidBitmap_lockPixels(env, bitmap, &pixels) != ANDROID_BITMAP_RESULT_SUCCESS || pixels == NULL) {
+        return;
+    }
+
+    uint16_t hl_lut[256];
+    uint8_t dehaze_lut[256];
+    int rcut_lut[257];
+    int bcut_lut[257];
+    int dx2_lut[4096];
+
+    for (int v = 0; v < 256; v++) {
+        if (v >= 246) {
+            hl_lut[v] = 0;
+        } else if (v <= 192) {
+            hl_lut[v] = 256;
+        } else {
+            hl_lut[v] = (uint16_t)(((246 - v) * 256) / 54);
+        }
+
+        if (dh > 0) {
+            if (v <= dh) {
+                dehaze_lut[v] = 0;
+            } else {
+                int dv = ((v - dh) * 255) / (255 - dh);
+                dehaze_lut[v] = clamp_u8(dv);
+            }
+        } else {
+            dehaze_lut[v] = (uint8_t)v;
+        }
+    }
+
+    for (int r2 = 0; r2 <= 256; r2++) {
+        /* Tengah dipotong ~17% merah, tepi/sudut dipotong ~37% merah sesuai profil radial lens-shading */
+        rcut_lut[r2] = ((44 + ((r2 * 52) >> 8)) * ar) / 100;
+        bcut_lut[r2] = ((10 + ((r2 * 24) >> 8)) * ar) / 100;
+    }
+
+    int cx = w >> 1;
+    int cy = h >> 1;
+    int cxs = cx >> 3;
+    int cys = cy >> 3;
+    int max_r2_s = cxs * cxs + cys * cys;
+    if (max_r2_s < 1) max_r2_s = 1;
+
+    for (int x = 0; x < w; x++) {
+        int dxs = (x - cx) >> 3;
+        dx2_lut[x] = (dxs * dxs * 256) / max_r2_s;
+    }
+
+    int sat_256 = (sat * 256) / 100;
+    int g_boost_base = (10 * ar * 256) / 100;
+    uint8_t *base = (uint8_t *)pixels;
+    size_t stride = info.stride;
+
+    for (int y = 0; y < h; y++) {
+        int dys = (y - cy) >> 3;
+        int dy2_256 = (dys * dys * 256) / max_r2_s;
+        uint8_t *row = base + (size_t)y * stride;
+
+        for (int x = 0; x < w; x++) {
+            int idx = x << 2;
+            int r = row[idx];
+            int g = row[idx + 1];
+            int b = row[idx + 2];
+
+            int mn = r < g ? r : g;
+            if (b < mn) mn = b;
+            int hl = (int)hl_lut[mn];
+
+            int r2 = dx2_lut[x] + dy2_256;
+            if (r2 > 256) r2 = 256;
+
+            int rcut = (rcut_lut[r2] * hl) >> 8;
+            int bcut = (bcut_lut[r2] * hl) >> 8;
+            int gadd = (g_boost_base * hl) >> 16;
+
+            int r1 = dehaze_lut[(r * (256 - rcut)) >> 8];
+            int g_tmp = g + ((g * gadd) >> 8);
+            if (g_tmp > 255) g_tmp = 255;
+            int g1 = dehaze_lut[g_tmp];
+            int b1 = dehaze_lut[(b * (256 - bcut)) >> 8];
+
+            int luma = (54 * r1 + 183 * g1 + 19 * b1) >> 8;
+            row[idx]     = clamp_u8(luma + (((r1 - luma) * sat_256) >> 8));
+            row[idx + 1] = clamp_u8(luma + (((g1 - luma) * sat_256) >> 8));
+            row[idx + 2] = clamp_u8(luma + (((b1 - luma) * sat_256) >> 8));
+        }
+    }
+
+    AndroidBitmap_unlockPixels(env, bitmap);
+}
+
+/* ============================================================================
+ * 2. MODE DETEKSI MBR (Thermal-Style Micro Phase-Change & First-Hotspot Lock)
+ *    Mendeteksi perubahan mikro pencairan gondorukem (rosin) / penguapan tiner
+ *    / didihan flux saat ditembak MBR, meredam goyangan global papan PCB,
+ *    menampilkan peta panas Ironbow, dan mengunci koordinat titik awal pertama.
+ * ============================================================================ */
+#define MBR_GW 160
+#define MBR_GH 120
+#define MBR_CELLS (MBR_GW * MBR_GH)
+
+static pthread_mutex_t g_mbr_mtx = PTHREAD_MUTEX_INITIALIZER;
+static int g_mbr_pal_ready = 0;
+static uint8_t g_iron_r[256];
+static uint8_t g_iron_g[256];
+static uint8_t g_iron_b[256];
+
+static int g_mbr_inited = 0;
+static int g_mbr_last_w = 0;
+static int g_mbr_last_h = 0;
+static int g_mbr_stable_frames = 0;
+static int g_mbr_locked = 0;
+static float g_mbr_lock_x = 0.5f;
+static float g_mbr_lock_y = 0.5f;
+
+static uint16_t g_mbr_base_luma[MBR_CELLS];
+static uint16_t g_mbr_base_chroma[MBR_CELLS];
+static uint16_t g_mbr_cur_luma[MBR_CELLS];
+static uint16_t g_mbr_cur_chroma[MBR_CELLS];
+static uint8_t g_mbr_diff[MBR_CELLS];
+static uint8_t g_mbr_heat[MBR_CELLS];
+static uint8_t g_mbr_smooth[MBR_CELLS];
+
+static void init_ironbow_palette_locked(void) {
+    if (g_mbr_pal_ready) return;
+    for (int t = 0; t < 256; t++) {
+        int r, g, b;
+        if (t < 64) {
+            r = t * 3;
+            g = 0;
+            b = 28 + (t << 1);
+        } else if (t < 128) {
+            int k = t - 64;
+            r = 192 + (k * 63) / 63;
+            g = (k * 56) / 63;
+            b = 156 - (k * 146) / 63;
+        } else if (t < 192) {
+            int k = t - 128;
+            r = 255;
+            g = 56 + (k * 144) / 63;
+            b = 0;
+        } else {
+            int k = t - 192;
+            r = 255;
+            g = 200 + (k * 55) / 63;
+            b = (k * 240) / 63;
+        }
+        g_iron_r[t] = clamp_u8(r);
+        g_iron_g[t] = clamp_u8(g);
+        g_iron_b[t] = clamp_u8(b);
+    }
+    g_mbr_pal_ready = 1;
+}
+
+JNIEXPORT void JNICALL
+Java_com_mikroskopcam_app_UvcNative_nativeProcessMbrThermal(
+    JNIEnv *env, jclass clazz, jobject bitmap,
+    jboolean resetBaseline, jint sensitivityPercent, jfloatArray outInfo
+) {
+    (void)clazz;
+    if (bitmap == NULL) return;
+    AndroidBitmapInfo info;
+    if (AndroidBitmap_getInfo(env, bitmap, &info) != ANDROID_BITMAP_RESULT_SUCCESS) return;
+    if (info.format != ANDROID_BITMAP_FORMAT_RGBA_8888) return;
+    int w = (int)info.width;
+    int h = (int)info.height;
+    if (w < 64 || h < 64 || w > 4096 || h > 4096) return;
+
+    void *pixels = NULL;
+    if (AndroidBitmap_lockPixels(env, bitmap, &pixels) != ANDROID_BITMAP_RESULT_SUCCESS || pixels == NULL) {
+        return;
+    }
+
+    int sens = (int)sensitivityPercent;
+    if (sens < 10) sens = 10;
+    if (sens > 100) sens = 100;
+
+    uint8_t *base = (uint8_t *)pixels;
+    size_t stride = info.stride;
+
+    pthread_mutex_lock(&g_mbr_mtx);
+    init_ironbow_palette_locked();
+
+    /* Tahap 1: Sampling 4x4 titik per sel (hasil langsung skala 8.4 fixed-point 0..4080 tanpa pembagian) */
+    for (int gy = 0; gy < MBR_GH; gy++) {
+        int y0 = (gy * h) / MBR_GH;
+        int y1 = ((gy + 1) * h) / MBR_GH;
+        int dy = (y1 - y0) >> 2;
+        if (dy < 1) dy = 1;
+
+        for (int gx = 0; gx < MBR_GW; gx++) {
+            int x0 = (gx * w) / MBR_GW;
+            int x1 = ((gx + 1) * w) / MBR_GW;
+            int dx = (x1 - x0) >> 2;
+            if (dx < 1) dx = 1;
+
+            int sum_l = 0;
+            int sum_c = 0;
+            for (int sy = 0; sy < 4; sy++) {
+                int py = y0 + sy * dy;
+                if (py >= h) py = h - 1;
+                const uint8_t *row = base + (size_t)py * stride;
+                for (int sx = 0; sx < 4; sx++) {
+                    int px = x0 + sx * dx;
+                    if (px >= w) px = w - 1;
+                    int idx = px << 2;
+                    int r = row[idx];
+                    int g = row[idx + 1];
+                    int b = row[idx + 2];
+                    int l = (77 * r + 150 * g + 29 * b) >> 8;
+                    int rg = r - g; if (rg < 0) rg = -rg;
+                    int gb = g - b; if (gb < 0) gb = -gb;
+                    int ch = rg + gb;
+                    if (ch > 255) ch = 255;
+                    sum_l += l;
+                    sum_c += ch;
+                }
+            }
+            int ci = gy * MBR_GW + gx;
+            g_mbr_cur_luma[ci] = (uint16_t)sum_l;
+            g_mbr_cur_chroma[ci] = (uint16_t)sum_c;
+        }
+    }
+
+    if (!g_mbr_inited || resetBaseline || w != g_mbr_last_w || h != g_mbr_last_h) {
+        memcpy(g_mbr_base_luma, g_mbr_cur_luma, sizeof(g_mbr_base_luma));
+        memcpy(g_mbr_base_chroma, g_mbr_cur_chroma, sizeof(g_mbr_base_chroma));
+        memset(g_mbr_heat, 0, sizeof(g_mbr_heat));
+        memset(g_mbr_smooth, 0, sizeof(g_mbr_smooth));
+        g_mbr_inited = 1;
+        g_mbr_last_w = w;
+        g_mbr_last_h = h;
+        g_mbr_stable_frames = 0;
+        g_mbr_locked = 0;
+    } else {
+        int moved_cells = 0;
+        int sum_diff = 0;
+        for (int i = 0; i < MBR_CELLS; i++) {
+            int dl = (int)g_mbr_cur_luma[i] - (int)g_mbr_base_luma[i];
+            if (dl < 0) dl = -dl;
+            int dc = (int)g_mbr_cur_chroma[i] - (int)g_mbr_base_chroma[i];
+            if (dc < 0) dc = -dc;
+            int d = (dl + ((dc * 3) >> 2)) >> 4;
+            if (d > 255) d = 255;
+            g_mbr_diff[i] = (uint8_t)d;
+            sum_diff += d;
+            if (d > 14) moved_cells++;
+        }
+
+        int mean_diff = sum_diff / MBR_CELLS;
+
+        /* Jika > 16% seluruh layar bergerak serentak = papan PCB digeser tangan / fokus berubah -> redam false alarm! */
+        if (moved_cells > (MBR_CELLS / 6)) {
+            for (int i = 0; i < MBR_CELLS; i++) {
+                g_mbr_base_luma[i] = (uint16_t)(((int)g_mbr_base_luma[i] + (int)g_mbr_cur_luma[i]) >> 1);
+                g_mbr_base_chroma[i] = (uint16_t)(((int)g_mbr_base_chroma[i] + (int)g_mbr_cur_chroma[i]) >> 1);
+                g_mbr_heat[i] = (uint8_t)(((int)g_mbr_heat[i] * 130) >> 8);
+            }
+            g_mbr_stable_frames = 0;
+        } else {
+            g_mbr_stable_frames++;
+            int thresh = 22 - (sens * 13) / 100;
+            if (thresh < 7) thresh = 7;
+            int neighbor_gate = mean_diff + ((thresh * 3) >> 2);
+            int gain = 175 + sens * 2;
+
+            for (int gy = 1; gy < MBR_GH - 1; gy++) {
+                int row_off = gy * MBR_GW;
+                for (int gx = 1; gx < MBR_GW - 1; gx++) {
+                    int ci = row_off + gx;
+                    int d = (int)g_mbr_diff[ci];
+                    int excess = d - mean_diff - thresh;
+                    int pulse = 0;
+
+                    if (excess > 0) {
+                        int nb_hits = 0;
+                        if (g_mbr_diff[ci - 1] >= neighbor_gate) nb_hits++;
+                        if (g_mbr_diff[ci + 1] >= neighbor_gate) nb_hits++;
+                        if (g_mbr_diff[ci - MBR_GW] >= neighbor_gate) nb_hits++;
+                        if (g_mbr_diff[ci + MBR_GW] >= neighbor_gate) nb_hits++;
+                        if (g_mbr_diff[ci - MBR_GW - 1] >= neighbor_gate) nb_hits++;
+                        if (g_mbr_diff[ci - MBR_GW + 1] >= neighbor_gate) nb_hits++;
+                        if (g_mbr_diff[ci + MBR_GW - 1] >= neighbor_gate) nb_hits++;
+                        if (g_mbr_diff[ci + MBR_GW + 1] >= neighbor_gate) nb_hits++;
+
+                        if (nb_hits >= 1) {
+                            pulse = (excess * gain) >> 5;
+                            if (pulse > 255) pulse = 255;
+                        }
+                    }
+
+                    int decayed = ((int)g_mbr_heat[ci] * 238) >> 8;
+                    int nh = pulse > decayed ? pulse : decayed;
+                    g_mbr_heat[ci] = (uint8_t)nh;
+
+                    /* Adaptasi perlahan hanya pada sel tenang agar bercak gondorukem cair tetap terbaca jelas */
+                    if (nh < 12) {
+                        int bl = (int)g_mbr_base_luma[ci];
+                        int cl = (int)g_mbr_cur_luma[ci];
+                        if (cl > bl + 2) g_mbr_base_luma[ci] = (uint16_t)(bl + 2);
+                        else if (cl < bl - 2) g_mbr_base_luma[ci] = (uint16_t)(bl - 2);
+
+                        int bc = (int)g_mbr_base_chroma[ci];
+                        int cc = (int)g_mbr_cur_chroma[ci];
+                        if (cc > bc + 2) g_mbr_base_chroma[ci] = (uint16_t)(bc + 2);
+                        else if (cc < bc - 2) g_mbr_base_chroma[ci] = (uint16_t)(bc - 2);
+                    }
+                }
+            }
+        }
+
+        /* Tahap 2: Penghalusan spasial 3x3 & deteksi sentroid titik panas pertama */
+        int peak_val = 0;
+        int peak_gx = MBR_GW / 2;
+        int peak_gy = MBR_GH / 2;
+        int hot_cells = 0;
+
+        memset(g_mbr_smooth, 0, MBR_GW);
+        memset(g_mbr_smooth + (MBR_GH - 1) * MBR_GW, 0, MBR_GW);
+        for (int gy = 1; gy < MBR_GH - 1; gy++) {
+            int ro = gy * MBR_GW;
+            g_mbr_smooth[ro] = 0;
+            g_mbr_smooth[ro + MBR_GW - 1] = 0;
+            for (int gx = 1; gx < MBR_GW - 1; gx++) {
+                int ci = ro + gx;
+                int s = ((int)g_mbr_heat[ci] << 2) +
+                        (((int)g_mbr_heat[ci - 1] + (int)g_mbr_heat[ci + 1] +
+                          (int)g_mbr_heat[ci - MBR_GW] + (int)g_mbr_heat[ci + MBR_GW]) << 1) +
+                        (int)g_mbr_heat[ci - MBR_GW - 1] + (int)g_mbr_heat[ci - MBR_GW + 1] +
+                        (int)g_mbr_heat[ci + MBR_GW - 1] + (int)g_mbr_heat[ci + MBR_GW + 1];
+                int sv = s >> 4;
+                g_mbr_smooth[ci] = (uint8_t)sv;
+                if (sv >= 75) hot_cells++;
+                if (sv > peak_val) {
+                    peak_val = sv;
+                    peak_gx = gx;
+                    peak_gy = gy;
+                }
+            }
+        }
+
+        float live_x = ((float)peak_gx + 0.5f) / (float)MBR_GW;
+        float live_y = ((float)peak_gy + 0.5f) / (float)MBR_GH;
+
+        if (peak_val >= 85) {
+            int x_min = peak_gx - 10; if (x_min < 1) x_min = 1;
+            int x_max = peak_gx + 10; if (x_max > MBR_GW - 2) x_max = MBR_GW - 2;
+            int y_min = peak_gy - 10; if (y_min < 1) y_min = 1;
+            int y_max = peak_gy + 10; if (y_max > MBR_GH - 2) y_max = MBR_GH - 2;
+            long w_sum = 0;
+            long wx_sum = 0;
+            long wy_sum = 0;
+            int gate = (peak_val * 6) / 10;
+            for (int gy = y_min; gy <= y_max; gy++) {
+                for (int gx = x_min; gx <= x_max; gx++) {
+                    int sv = (int)g_mbr_smooth[gy * MBR_GW + gx];
+                    if (sv >= gate) {
+                        w_sum += sv;
+                        wx_sum += (long)sv * gx;
+                        wy_sum += (long)sv * gy;
+                    }
+                }
+            }
+            if (w_sum > 0) {
+                live_x = (((float)wx_sum / (float)w_sum) + 0.5f) / (float)MBR_GW;
+                live_y = (((float)wy_sum / (float)w_sum) + 0.5f) / (float)MBR_GH;
+            }
+
+            if (!g_mbr_locked && g_mbr_stable_frames >= 6 &&
+                peak_val >= 125 && hot_cells >= 2 && hot_cells <= (MBR_CELLS / 9)) {
+                g_mbr_locked = 1;
+                g_mbr_lock_x = live_x;
+                g_mbr_lock_y = live_y;
+            }
+        }
+
+        if (outInfo != NULL && (*env)->GetArrayLength(env, outInfo) >= 6) {
+            jfloat res[6];
+            res[0] = g_mbr_locked ? 1.0f : 0.0f;
+            res[1] = g_mbr_lock_x;
+            res[2] = g_mbr_lock_y;
+            res[3] = (peak_val >= 85 && hot_cells <= (MBR_CELLS / 8)) ? 1.0f : 0.0f;
+            res[4] = live_x;
+            res[5] = live_y;
+            (*env)->SetFloatArrayRegion(env, outInfo, 0, 6, res);
+        }
+    }
+
+    if ((resetBaseline || g_mbr_stable_frames == 0) && outInfo != NULL && (*env)->GetArrayLength(env, outInfo) >= 6) {
+        jfloat res[6];
+        res[0] = g_mbr_locked ? 1.0f : 0.0f;
+        res[1] = g_mbr_lock_x;
+        res[2] = g_mbr_lock_y;
+        res[3] = 0.0f;
+        res[4] = 0.5f;
+        res[5] = 0.5f;
+        (*env)->SetFloatArrayRegion(env, outInfo, 0, 6, res);
+    }
+
+    /* Tahap 3: Render visual Thermal Ironbow berlatar biru gelap tajam di atas Bitmap */
+    uint16_t gx0_lut[4096];
+    uint16_t gx1_lut[4096];
+    uint16_t fx_lut[4096];
+    for (int x = 0; x < w; x++) {
+        int pos256 = (x * (MBR_GW - 1) * 256) / (w > 1 ? (w - 1) : 1);
+        int g0 = pos256 >> 8;
+        int g1 = g0 + 1;
+        if (g1 >= MBR_GW) g1 = MBR_GW - 1;
+        gx0_lut[x] = (uint16_t)g0;
+        gx1_lut[x] = (uint16_t)g1;
+        fx_lut[x] = (uint16_t)(pos256 & 0xFF);
+    }
+
+    for (int y = 0; y < h; y++) {
+        int ypos256 = (y * (MBR_GH - 1) * 256) / (h > 1 ? (h - 1) : 1);
+        int gy0 = ypos256 >> 8;
+        int gy1 = gy0 + 1;
+        if (gy1 >= MBR_GH) gy1 = MBR_GH - 1;
+        int fy = ypos256 & 0xFF;
+        int ify = 256 - fy;
+
+        const uint8_t *srow0 = g_mbr_smooth + gy0 * MBR_GW;
+        const uint8_t *srow1 = g_mbr_smooth + gy1 * MBR_GW;
+        uint8_t *row = base + (size_t)y * stride;
+
+        for (int x = 0; x < w; x++) {
+            int idx = x << 2;
+            int r = row[idx];
+            int g = row[idx + 1];
+            int b = row[idx + 2];
+
+            int luma = (77 * r + 150 * g + 29 * b) >> 8;
+            /* Kontras tepi komponen PCB dalam visi thermal biru-gelap */
+            int bg_r = (luma * 44) >> 8;
+            int bg_g = (luma * 78) >> 8;
+            int bg_b = 24 + ((luma * 148) >> 8);
+
+            int g0 = gx0_lut[x];
+            int g1 = gx1_lut[x];
+            int fx = fx_lut[x];
+            int ifx = 256 - fx;
+
+            int top_h = (int)srow0[g0] * ifx + (int)srow0[g1] * fx;
+            int bot_h = (int)srow1[g0] * ifx + (int)srow1[g1] * fx;
+            int hv = (top_h * ify + bot_h * fy) >> 16;
+
+            if (hv <= 14) {
+                row[idx]     = (uint8_t)bg_r;
+                row[idx + 1] = (uint8_t)bg_g;
+                row[idx + 2] = (uint8_t)bg_b;
+            } else {
+                if (hv > 255) hv = 255;
+                int alpha = (hv - 14) * 3;
+                if (alpha > 245) alpha = 245;
+                int ialpha = 256 - alpha;
+                int tr = g_iron_r[hv];
+                int tg = g_iron_g[hv];
+                int tb = g_iron_b[hv];
+                row[idx]     = clamp_u8((bg_r * ialpha + tr * alpha) >> 8);
+                row[idx + 1] = clamp_u8((bg_g * ialpha + tg * alpha) >> 8);
+                row[idx + 2] = clamp_u8((bg_b * ialpha + tb * alpha) >> 8);
+            }
+        }
+    }
+
+    pthread_mutex_unlock(&g_mbr_mtx);
+    AndroidBitmap_unlockPixels(env, bitmap);
+}
+
+/* ============================================================================
+ * 3. KONVERSI RGBA BITMAP -> BIDANG YUV_420_888 MEDIACODEC HARDWARE ENCODER
+ *    Kompatibel penuh dengan seluruh layout I420 / NV12 / NV21 & padding sliceHeight
+ *    pada MediaTek (Helio G80 SM-A325F), Qualcomm, Exynos, dan Unisoc (API 21..36).
+ * ============================================================================ */
+JNIEXPORT jint JNICALL
+Java_com_mikroskopcam_app_UvcNative_nativeBitmapToYuv420Planes(
+    JNIEnv *env, jclass clazz,
+    jobject bitmap,
+    jobject yBuf, jint yRowStride,
+    jobject uBuf, jobject vBuf, jint uvRowStride, jint uvPixelStride,
+    jint width, jint height, jboolean mirrorX
+) {
+    (void)clazz;
+    if (bitmap == NULL || yBuf == NULL || uBuf == NULL || vBuf == NULL) return -1;
+    if (width < 16 || height < 16) return -1;
+
+    uint8_t *y_ptr = (uint8_t *)(*env)->GetDirectBufferAddress(env, yBuf);
+    uint8_t *u_ptr = (uint8_t *)(*env)->GetDirectBufferAddress(env, uBuf);
+    uint8_t *v_ptr = (uint8_t *)(*env)->GetDirectBufferAddress(env, vBuf);
+    jlong y_cap = (*env)->GetDirectBufferCapacity(env, yBuf);
+    jlong u_cap = (*env)->GetDirectBufferCapacity(env, uBuf);
+    jlong v_cap = (*env)->GetDirectBufferCapacity(env, vBuf);
+    if (!y_ptr || !u_ptr || !v_ptr || y_cap <= 0 || u_cap <= 0 || v_cap <= 0) return -2;
+
+    AndroidBitmapInfo info;
+    if (AndroidBitmap_getInfo(env, bitmap, &info) != ANDROID_BITMAP_RESULT_SUCCESS) return -3;
+    if (info.format != ANDROID_BITMAP_FORMAT_RGBA_8888) return -4;
+
+    void *pixels = NULL;
+    if (AndroidBitmap_lockPixels(env, bitmap, &pixels) != ANDROID_BITMAP_RESULT_SUCCESS || pixels == NULL) {
+        return -5;
+    }
+
+    int w = (int)width;
+    int h = (int)height;
+    if ((int)info.width < w) w = (int)info.width;
+    if ((int)info.height < h) h = (int)info.height;
+    w &= ~1;
+    h &= ~1;
+
+    const uint8_t *src_base = (const uint8_t *)pixels;
+    size_t src_stride = info.stride;
+    int mir = mirrorX ? 1 : 0;
+    int ys = (int)yRowStride;
+    int uvs = (int)uvRowStride;
+    int uvp = (int)uvPixelStride;
+    if (uvp < 1) uvp = 1;
+
+    size_t max_y_off = 0;
+    size_t max_u_off = 0;
+    size_t max_v_off = 0;
+
+    for (int y = 0; y < h; y += 2) {
+        const uint8_t *srow0 = src_base + (size_t)y * src_stride;
+        const uint8_t *srow1 = src_base + (size_t)(y + 1) * src_stride;
+        size_t y_row0_off = (size_t)y * (size_t)ys;
+        size_t y_row1_off = (size_t)(y + 1) * (size_t)ys;
+        size_t uv_row_off = (size_t)(y >> 1) * (size_t)uvs;
+
+        for (int x = 0; x < w; x += 2) {
+            int sx0 = mir ? (w - 1 - x) : x;
+            int sx1 = mir ? (w - 2 - x) : (x + 1);
+            int i00 = sx0 << 2;
+            int i01 = sx1 << 2;
+
+            int r00 = srow0[i00], g00 = srow0[i00 + 1], b00 = srow0[i00 + 2];
+            int r01 = srow0[i01], g01 = srow0[i01 + 1], b01 = srow0[i01 + 2];
+            int r10 = srow1[i00], g10 = srow1[i00 + 1], b10 = srow1[i00 + 2];
+            int r11 = srow1[i01], g11 = srow1[i01 + 1], b11 = srow1[i01 + 2];
+
+            int y00 = ((66 * r00 + 129 * g00 + 25 * b00 + 128) >> 8) + 16;
+            int y01 = ((66 * r01 + 129 * g01 + 25 * b01 + 128) >> 8) + 16;
+            int y10 = ((66 * r10 + 129 * g10 + 25 * b10 + 128) >> 8) + 16;
+            int y11 = ((66 * r11 + 129 * g11 + 25 * b11 + 128) >> 8) + 16;
+
+            if (y_row0_off + (size_t)(x + 1) < (size_t)y_cap) {
+                y_ptr[y_row0_off + (size_t)x]     = clamp_u8(y00);
+                y_ptr[y_row0_off + (size_t)x + 1] = clamp_u8(y01);
+            }
+            if (y_row1_off + (size_t)(x + 1) < (size_t)y_cap) {
+                y_ptr[y_row1_off + (size_t)x]     = clamp_u8(y10);
+                y_ptr[y_row1_off + (size_t)x + 1] = clamp_u8(y11);
+                max_y_off = y_row1_off + (size_t)x + 2;
+            }
+
+            int ra = (r00 + r01 + r10 + r11 + 2) >> 2;
+            int ga = (g00 + g01 + g10 + g11 + 2) >> 2;
+            int ba = (b00 + b01 + b10 + b11 + 2) >> 2;
+
+            int u_val = ((-38 * ra - 74 * ga + 112 * ba + 128) >> 8) + 128;
+            int v_val = ((112 * ra - 94 * ga - 18 * ba + 128) >> 8) + 128;
+
+            size_t uv_off = uv_row_off + (size_t)(x >> 1) * (size_t)uvp;
+            if (uv_off < (size_t)u_cap) {
+                u_ptr[uv_off] = clamp_u8(u_val);
+                if (uv_off + 1 > max_u_off) max_u_off = uv_off + 1;
+            }
+            if (uv_off < (size_t)v_cap) {
+                v_ptr[uv_off] = clamp_u8(v_val);
+                if (uv_off + 1 > max_v_off) max_v_off = uv_off + 1;
+            }
+        }
+    }
+
+    AndroidBitmap_unlockPixels(env, bitmap);
+
+    uintptr_t base_addr = (uintptr_t)y_ptr;
+    uintptr_t end_y = (uintptr_t)(y_ptr + max_y_off);
+    uintptr_t end_u = (uintptr_t)(u_ptr + max_u_off);
+    uintptr_t end_v = (uintptr_t)(v_ptr + max_v_off);
+    uintptr_t max_end = end_y;
+    if (end_u > max_end) max_end = end_u;
+    if (end_v > max_end) max_end = end_v;
+
+    jint std_bytes = (jint)((w * h * 3) / 2);
+    if (max_end > base_addr && (max_end - base_addr) <= (uintptr_t)(w * h * 4)) {
+        jint span = (jint)(max_end - base_addr);
+        return span >= std_bytes ? span : std_bytes;
+    }
+    return std_bytes;
+}

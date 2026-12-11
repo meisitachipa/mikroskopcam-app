@@ -21,7 +21,6 @@ import android.hardware.usb.UsbConstants
 import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbDeviceConnection
 import android.hardware.usb.UsbManager
-import android.media.MediaRecorder
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -33,9 +32,11 @@ import androidx.core.content.ContextCompat
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 enum class PcbColorFilter {
+    EYE_CALIBRATED,
     REAL_NATURAL,
     MONO_CONTRAST,
     INVERT_TRACE
@@ -161,7 +162,6 @@ class UvcCameraEngine(
     private val usbManager = context.getSystemService(Context.USB_SERVICE) as UsbManager
     private val mainHandler = Handler(Looper.getMainLooper())
     private val renderLock = Any()
-    private val recorderLock = Any()
     private val streamSeqGen = AtomicInteger(1)
 
     private var activeSessionEnabled = false
@@ -200,9 +200,8 @@ class UvcCameraEngine(
     var isStreaming: Boolean = false
         private set
 
-    @Volatile
-    var isRecording: Boolean = false
-        private set
+    val isRecording: Boolean
+        get() = videoRecorder.isRecording
 
     @Volatile
     var isFrozen: Boolean = false
@@ -229,20 +228,50 @@ class UvcCameraEngine(
     var mirrorHorizontal: Boolean = false
         private set
 
-    // Parameter ISP Murni Real Pabrik Kamera:
-    // sharpnessPercent = 50 -> 100% nilai asli REQ_GET_DEF pabrik (tanpa penajam buatan)
-    // contrastPercent  = 100 -> 100% nilai asli REQ_GET_DEF pabrik
-    // exposurePercent  = 100 -> 100% nilai asli REQ_GET_DEF pabrik
+    // Parameter ISP & Kalibrasi Warna Mata:
     var sharpnessPercent: Int = 50
         private set
     var contrastPercent: Int = 100
         private set
     var exposurePercent: Int = 100
         private set
+    var antiRedPercent: Int = 75
+        private set
+    var saturationPercent: Int = 138
+        private set
     var antiGlareFastMode: Boolean = true
         private set
-    var pcbColorFilter: PcbColorFilter = PcbColorFilter.REAL_NATURAL
+    var pcbColorFilter: PcbColorFilter = PcbColorFilter.EYE_CALIBRATED
         private set
+
+    // Mode Deteksi Panas / Cairan MBR (Rosin / Tiner / Flux)
+    @Volatile
+    var mbrThermalMode: Boolean = false
+        private set
+    @Volatile
+    var mbrSensitivityPercent: Int = 68
+        private set
+    private val mbrResetPending = AtomicBoolean(true)
+    private val mbrInfoBuf = FloatArray(6)
+    @Volatile
+    private var lastMbrLocked: Boolean = false
+    @Volatile
+    private var lastMbrLockNormX: Float = 0.5f
+    @Volatile
+    private var lastMbrLockNormY: Float = 0.5f
+    @Volatile
+    private var lastMbrLive: Boolean = false
+    @Volatile
+    private var lastMbrLiveNormX: Float = 0.5f
+    @Volatile
+    private var lastMbrLiveNormY: Float = 0.5f
+
+    var onMbrOverlayUpdate: ((active: Boolean, locked: Boolean, lockX: Float, lockY: Float, live: Boolean, liveX: Float, liveY: Float) -> Unit)? = null
+
+    private val transformLock = Any()
+    private val currentViewMatrix = Matrix()
+    private var lastViewW: Int = 0
+    private var lastViewH: Int = 0
 
     @Volatile
     private var hwSharpnessOk: Boolean = false
@@ -281,13 +310,8 @@ class UvcCameraEngine(
     private val gpuLayerPaint = Paint(Paint.FILTER_BITMAP_FLAG)
     private var activeGpuColorMatrix: ColorMatrix? = null
     private val dstRect = Rect()
-    private val recRect = Rect()
 
-    private var mediaRecorder: MediaRecorder? = null
-    private var recorderSurface: Surface? = null
-    private var currentVideoTarget: VideoOutputTarget? = null
-    private var recWidth = 1280
-    private var recHeight = 720
+    private val videoRecorder = UvcVideoRecorder(context)
 
     private val debouncedScanRunnable = Runnable {
         if (activeSessionEnabled && !isStreaming) {
@@ -424,12 +448,18 @@ class UvcCameraEngine(
         exposure: Int,
         antiGlare: Boolean,
         fitMode: Boolean,
-        colorFilter: PcbColorFilter = PcbColorFilter.REAL_NATURAL
+        colorFilter: PcbColorFilter = PcbColorFilter.EYE_CALIBRATED,
+        antiRed: Int = 75,
+        saturation: Int = 138,
+        mbrSensitivity: Int = 68
     ) {
         preferredModeKey = modeKey.ifBlank { "AUTO" }
         sharpnessPercent = sharpness.coerceIn(0, 100)
         contrastPercent = contrast.coerceIn(50, 150)
         exposurePercent = exposure.coerceIn(50, 150)
+        antiRedPercent = antiRed.coerceIn(0, 100)
+        saturationPercent = saturation.coerceIn(50, 200)
+        mbrSensitivityPercent = mbrSensitivity.coerceIn(10, 100)
         antiGlareFastMode = antiGlare
         fitFullFrame = fitMode
         pcbColorFilter = colorFilter
@@ -924,6 +954,21 @@ class UvcCameraEngine(
                     UvcNative.nativeSharpenBitmap(bmp, softSharp)
                 }
 
+                if (mbrThermalMode) {
+                    val resetNow = mbrResetPending.getAndSet(false)
+                    UvcNative.nativeProcessMbrThermal(bmp, resetNow, mbrSensitivityPercent, mbrInfoBuf)
+                    lastMbrLocked = mbrInfoBuf[0] >= 0.5f
+                    lastMbrLockNormX = mbrInfoBuf[1]
+                    lastMbrLockNormY = mbrInfoBuf[2]
+                    lastMbrLive = mbrInfoBuf[3] >= 0.5f
+                    lastMbrLiveNormX = mbrInfoBuf[4]
+                    lastMbrLiveNormY = mbrInfoBuf[5]
+                    dispatchMbrOverlay()
+                } else if (pcbColorFilter == PcbColorFilter.EYE_CALIBRATED) {
+                    val dehaze = if (antiRedPercent > 15) 11 else 0
+                    UvcNative.nativeCalibrateOpticalBitmap(bmp, antiRedPercent, saturationPercent, dehaze)
+                }
+
                 renderedBmp = bmp
                 val st = textureView.surfaceTexture
                 if (st != null) {
@@ -934,7 +979,6 @@ class UvcCameraEngine(
                     try {
                         val canvas = surf.lockCanvas(null)
                         if (canvas != null) {
-                            // Blit cepat tanpa ColorMatrix CPU (0ms overhead); filter warna ditangani GPU TextureView!
                             if (canvas.width == bmp.width && canvas.height == bmp.height) {
                                 canvas.drawBitmap(bmp, 0f, 0f, null)
                             } else {
@@ -966,21 +1010,9 @@ class UvcCameraEngine(
             }
         }
 
-        if (isRecording) {
-            synchronized(recorderLock) {
-                val recSurf = recorderSurface
-                if (recSurf != null && recSurf.isValid) {
-                    try {
-                        val rc = recSurf.lockCanvas(null)
-                        if (rc != null) {
-                            recRect.set(0, 0, rc.width, rc.height)
-                            val recPaint = if (activeGpuColorMatrix != null) gpuLayerPaint else null
-                            rc.drawBitmap(finalBmp, null, recRect, recPaint)
-                            recSurf.unlockCanvasAndPost(rc)
-                        }
-                    } catch (_: Exception) {}
-                }
-            }
+        if (videoRecorder.isRecording) {
+            val recPaint = if (!mbrThermalMode && activeGpuColorMatrix != null) gpuLayerPaint else null
+            videoRecorder.submitFrame(finalBmp, recPaint, mirrorHorizontal)
         }
 
         onAfBitmap(finalBmp)
@@ -1059,12 +1091,91 @@ class UvcCameraEngine(
 
     fun cyclePcbColorFilter(): PcbColorFilter {
         pcbColorFilter = when (pcbColorFilter) {
+            PcbColorFilter.EYE_CALIBRATED -> PcbColorFilter.REAL_NATURAL
             PcbColorFilter.REAL_NATURAL -> PcbColorFilter.MONO_CONTRAST
             PcbColorFilter.MONO_CONTRAST -> PcbColorFilter.INVERT_TRACE
-            PcbColorFilter.INVERT_TRACE -> PcbColorFilter.REAL_NATURAL
+            PcbColorFilter.INVERT_TRACE -> PcbColorFilter.EYE_CALIBRATED
         }
         rebuildColorMatrix()
         return pcbColorFilter
+    }
+
+    fun setAntiRedPercent(pct: Int) {
+        antiRedPercent = pct.coerceIn(0, 100)
+        if (pcbColorFilter == PcbColorFilter.REAL_NATURAL && antiRedPercent > 0) {
+            pcbColorFilter = PcbColorFilter.EYE_CALIBRATED
+            rebuildColorMatrix()
+        }
+    }
+
+    fun setSaturationPercent(pct: Int) {
+        saturationPercent = pct.coerceIn(50, 200)
+        if (pcbColorFilter == PcbColorFilter.REAL_NATURAL && saturationPercent != 100) {
+            pcbColorFilter = PcbColorFilter.EYE_CALIBRATED
+            rebuildColorMatrix()
+        }
+    }
+
+    fun setMbrThermalMode(enabled: Boolean) {
+        mbrThermalMode = enabled
+        if (enabled) {
+            mbrResetPending.set(true)
+            lastMbrLocked = false
+            lastMbrLive = false
+        } else {
+            lastMbrLocked = false
+            lastMbrLive = false
+        }
+        rebuildColorMatrix()
+        dispatchMbrOverlay()
+    }
+
+    fun toggleMbrThermalMode(): Boolean {
+        setMbrThermalMode(!mbrThermalMode)
+        return mbrThermalMode
+    }
+
+    fun resetMbrHotspot() {
+        mbrResetPending.set(true)
+        lastMbrLocked = false
+        lastMbrLive = false
+        dispatchMbrOverlay()
+    }
+
+    fun setMbrSensitivity(pct: Int) {
+        mbrSensitivityPercent = pct.coerceIn(10, 100)
+    }
+
+    private fun dispatchMbrOverlay() {
+        val cb = onMbrOverlayUpdate ?: return
+        if (!mbrThermalMode) {
+            cb(false, false, -1f, -1f, false, -1f, -1f)
+            return
+        }
+        var lockX = -1f
+        var lockY = -1f
+        var liveX = -1f
+        var liveY = -1f
+        synchronized(transformLock) {
+            if (lastViewW > 0 && lastViewH > 0) {
+                val pt = FloatArray(2)
+                if (lastMbrLocked) {
+                    pt[0] = lastMbrLockNormX * lastViewW
+                    pt[1] = lastMbrLockNormY * lastViewH
+                    currentViewMatrix.mapPoints(pt)
+                    lockX = pt[0]
+                    lockY = pt[1]
+                }
+                if (lastMbrLive) {
+                    pt[0] = lastMbrLiveNormX * lastViewW
+                    pt[1] = lastMbrLiveNormY * lastViewH
+                    currentViewMatrix.mapPoints(pt)
+                    liveX = pt[0]
+                    liveY = pt[1]
+                }
+            }
+        }
+        cb(true, lastMbrLocked, lockX, lockY, lastMbrLive, liveX, liveY)
     }
 
     fun setSharpness(pct: Int) {
@@ -1113,8 +1224,10 @@ class UvcCameraEngine(
         sharpnessPercent = 50
         contrastPercent = 100
         exposurePercent = 100
+        antiRedPercent = 75
+        saturationPercent = 138
         antiGlareFastMode = true
-        pcbColorFilter = PcbColorFilter.REAL_NATURAL
+        pcbColorFilter = PcbColorFilter.EYE_CALIBRATED
         val conn = usbConnection
         if (conn != null && activeVcIntf >= 0) {
             applyHardwareIspSettings(conn.fileDescriptor, activeVcIntf, activeItId, activePuId)
@@ -1124,6 +1237,20 @@ class UvcCameraEngine(
     }
 
     private fun rebuildColorMatrix() {
+        if (mbrThermalMode) {
+            synchronized(renderLock) {
+                activeGpuColorMatrix = null
+                gpuLayerPaint.colorFilter = null
+            }
+            val clearView = Runnable {
+                if (textureView.layerType != View.LAYER_TYPE_NONE) {
+                    textureView.setLayerType(View.LAYER_TYPE_NONE, null)
+                }
+            }
+            if (Looper.myLooper() == Looper.getMainLooper()) clearView.run() else mainHandler.post(clearView)
+            return
+        }
+
         val c = if (hwContrastOk) 1.0f else (contrastPercent / 100f)
         val bScale = if (hwBrightnessOk) 1.0f else (exposurePercent / 100f)
         val scale = c * bScale
@@ -1133,6 +1260,7 @@ class UvcCameraEngine(
         val isNeutralScale = kotlin.math.abs(scale - 1f) < 0.005f && kotlin.math.abs(offset) < 0.5f
 
         val cm: ColorMatrix? = when (pcbColorFilter) {
+            PcbColorFilter.EYE_CALIBRATED,
             PcbColorFilter.REAL_NATURAL -> {
                 if (isNeutralScale) {
                     null
@@ -1329,7 +1457,15 @@ class UvcCameraEngine(
         if (panOffsetX != 0f || panOffsetY != 0f) {
             matrix.postTranslate(panOffsetX, panOffsetY)
         }
+        synchronized(transformLock) {
+            currentViewMatrix.set(matrix)
+            lastViewW = viewWidth
+            lastViewH = viewHeight
+        }
         textureView.setTransform(matrix)
+        if (mbrThermalMode) {
+            dispatchMbrOverlay()
+        }
     }
 
     fun capturePhoto(callback: (Boolean) -> Unit) {
@@ -1339,11 +1475,14 @@ class UvcCameraEngine(
         var cmCopy: ColorMatrix? = null
         val rot = userRotationDeg
         val mir = mirrorHorizontal
+        val drawMbrLock = mbrThermalMode && lastMbrLocked
+        val mbrNormX = lastMbrLockNormX
+        val mbrNormY = lastMbrLockNormY
         synchronized(renderLock) {
             val src = reusableBitmap
             if (src != null && !src.isRecycled) {
-                nativeCopy = src.copy(Bitmap.Config.ARGB_8888, false)
-                cmCopy = activeGpuColorMatrix?.let { ColorMatrix(it) }
+                nativeCopy = src.copy(Bitmap.Config.ARGB_8888, true)
+                cmCopy = if (mbrThermalMode) null else activeGpuColorMatrix?.let { ColorMatrix(it) }
             }
         }
 
@@ -1356,6 +1495,29 @@ class UvcCameraEngine(
         Thread {
             val toSave: Bitmap = if (nativeCopy != null) {
                 val rawBmp = nativeCopy!!
+                if (drawMbrLock) {
+                    val c = Canvas(rawBmp)
+                    val unit = (minOf(rawBmp.width, rawBmp.height) / 36f).coerceAtLeast(10f)
+                    val cx = mbrNormX * rawBmp.width
+                    val cy = mbrNormY * rawBmp.height
+                    val pOut = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                        color = Color.rgb(255, 59, 48)
+                        style = Paint.Style.STROKE
+                        strokeWidth = (unit * 0.16f).coerceAtLeast(2.5f)
+                    }
+                    val pIn = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                        color = Color.rgb(250, 204, 21)
+                        style = Paint.Style.STROKE
+                        strokeWidth = (unit * 0.13f).coerceAtLeast(2f)
+                    }
+                    c.drawCircle(cx, cy, unit, pOut)
+                    val gap = unit * 0.45f
+                    val tick = unit * 1.45f
+                    c.drawLine(cx - tick, cy, cx - gap, cy, pIn)
+                    c.drawLine(cx + gap, cy, cx + tick, cy, pIn)
+                    c.drawLine(cx, cy - tick, cx, cy - gap, pIn)
+                    c.drawLine(cx, cy + gap, cx, cy + tick, pIn)
+                }
                 if (rot == 0 && !mir && cmCopy == null) {
                     rawBmp
                 } else {
@@ -1387,86 +1549,39 @@ class UvcCameraEngine(
         }.start()
     }
 
-    @Suppress("DEPRECATION")
     fun startRecording(callback: (Boolean) -> Unit) {
-        if (!isStreaming || isRecording) {
+        if (!isStreaming || videoRecorder.isRecording) {
             callback(false)
             return
         }
-        val target = GallerySaver.createVideoTarget(context)
-        if (target == null) {
-            callback(false)
-            return
+        var initBmp: Bitmap? = null
+        var initPaint: Paint? = null
+        synchronized(renderLock) {
+            val src = reusableBitmap
+            if (src != null && !src.isRecycled) {
+                initBmp = src.copy(Bitmap.Config.ARGB_8888, false)
+                val cm = if (mbrThermalMode) null else activeGpuColorMatrix
+                if (cm != null) {
+                    initPaint = Paint(Paint.FILTER_BITMAP_FLAG).apply {
+                        colorFilter = ColorMatrixColorFilter(ColorMatrix(cm))
+                    }
+                }
+            }
         }
-
-        recWidth = ((streamWidth + 8) / 16 * 16).coerceAtLeast(320)
-        recHeight = ((streamHeight + 8) / 16 * 16).coerceAtLeast(240)
-
-        try {
-            val recorder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                MediaRecorder(context)
-            } else {
-                MediaRecorder()
-            }
-            recorder.setVideoSource(MediaRecorder.VideoSource.SURFACE)
-            recorder.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
-            if (target.pfd != null) {
-                recorder.setOutputFile(target.pfd.fileDescriptor)
-            } else if (target.legacyFile != null) {
-                recorder.setOutputFile(target.legacyFile.absolutePath)
-            }
-            recorder.setVideoEncodingBitRate(6_500_000)
-            recorder.setVideoFrameRate(25)
-            recorder.setVideoSize(recWidth, recHeight)
-            recorder.setVideoEncoder(MediaRecorder.VideoEncoder.H264)
-            if (userRotationDeg != 0) {
-                recorder.setOrientationHint(userRotationDeg)
-            }
-            recorder.prepare()
-
-            synchronized(recorderLock) {
-                currentVideoTarget = target
-                mediaRecorder = recorder
-                recorderSurface = recorder.surface
-                recorder.start()
-                isRecording = true
-            }
-            callback(true)
-        } catch (_: Exception) {
-            synchronized(recorderLock) {
-                isRecording = false
-                try { mediaRecorder?.reset() } catch (_: Exception) {}
-                try { mediaRecorder?.release() } catch (_: Exception) {}
-                mediaRecorder = null
-                recorderSurface = null
-                GallerySaver.finalizeVideoTarget(context, target, keepFile = false)
-                currentVideoTarget = null
-            }
-            callback(false)
-        }
+        val started = videoRecorder.start(
+            srcWidth = streamWidth,
+            srcHeight = streamHeight,
+            rotationDeg = userRotationDeg,
+            mirrorX = mirrorHorizontal,
+            initialBitmap = initBmp,
+            initialColorPaint = initPaint
+        )
+        try { initBmp?.recycle() } catch (_: Exception) {}
+        callback(started)
     }
 
     fun stopRecording(save: Boolean = true): Boolean {
-        if (!isRecording) return false
-        var savedOk = false
-        var target: VideoOutputTarget?
-        synchronized(recorderLock) {
-            isRecording = false
-            target = currentVideoTarget
-            currentVideoTarget = null
-            try {
-                mediaRecorder?.stop()
-                savedOk = save
-            } catch (_: Exception) {
-                savedOk = false
-            }
-            try { mediaRecorder?.reset() } catch (_: Exception) {}
-            try { mediaRecorder?.release() } catch (_: Exception) {}
-            mediaRecorder = null
-            recorderSurface = null
-        }
-        GallerySaver.finalizeVideoTarget(context, target, keepFile = savedOk)
-        return savedOk
+        return videoRecorder.stop(save)
     }
 
     private fun emitPhase(phase: UvcConnPhase, detail: String) {
@@ -1716,7 +1831,7 @@ class UvcCameraEngine(
                                                 val off = pos + 26 + k * 4
                                                 if (off + 4 <= pos + len) {
                                                     val iv = getLe32(raw, off)
-                                                    if (iv in 160_000..3_500_000) {
+                                                    if (iv in 160_000..20_000_000) {
                                                         rawIvs.add(iv)
                                                     }
                                                 }
@@ -1744,11 +1859,11 @@ class UvcCameraEngine(
                                                     .coerceIn(minIv.coerceAtLeast(160_000), maxIv.coerceAtLeast(333_333))
                                                 ivSet.add(safeIv)
                                             }
-                                            if (minIv in 160_000..3_500_000) ivSet.add(minIv)
-                                            if (defIv in 160_000..3_500_000) ivSet.add(defIv)
-                                            if (maxIv in 160_000..3_500_000) ivSet.add(maxIv)
+                                            if (minIv in 160_000..20_000_000) ivSet.add(minIv)
+                                            if (defIv in 160_000..20_000_000) ivSet.add(defIv)
+                                            if (maxIv in 160_000..20_000_000) ivSet.add(maxIv)
                                         }
-                                        if (defIv in 160_000..3_500_000) ivSet.add(defIv)
+                                        if (defIv in 160_000..20_000_000) ivSet.add(defIv)
                                         if (ivSet.isEmpty()) ivSet.add(333_333)
 
                                         val ivList = ivSet.toList()

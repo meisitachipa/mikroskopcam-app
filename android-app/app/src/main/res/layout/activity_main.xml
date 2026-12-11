@@ -497,12 +497,12 @@
                     android:layout_width="match_parent"
                     android:layout_height="30dp"
                     android:layout_marginBottom="7dp"
-                    android:background="@drawable/bg_seg_container"
+                    android:background="@drawable/bg_tile_active"
                     android:clickable="true"
                     android:focusable="true"
                     android:gravity="center"
-                    android:text="WARNA: ASLI REAL KAMERA"
-                    android:textColor="#E2E8F0"
+                    android:text="WARNA: NATURAL MATA PCB"
+                    android:textColor="#E0F2FE"
                     android:textSize="9.5sp"
                     android:textStyle="bold" />
 
@@ -606,6 +606,76 @@
                         android:fontFamily="monospace"
                         android:gravity="end"
                         android:text="100%"
+                        android:textColor="#E2E8F0"
+                        android:textSize="10sp" />
+                </LinearLayout>
+
+                <!-- Slider Reduksi Merah Sensor (75% = Kalibrasi Lensa) -->
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="3dp"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal">
+
+                    <TextView
+                        android:layout_width="54dp"
+                        android:layout_height="wrap_content"
+                        android:text="Merah-"
+                        android:textColor="#FCA5A5"
+                        android:textSize="10sp"
+                        android:textStyle="bold" />
+
+                    <SeekBar
+                        android:id="@+id/seekAntiRed"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:max="100"
+                        android:progress="75" />
+
+                    <TextView
+                        android:id="@+id/valAntiRed"
+                        android:layout_width="34dp"
+                        android:layout_height="wrap_content"
+                        android:fontFamily="monospace"
+                        android:gravity="end"
+                        android:text="75%"
+                        android:textColor="#E2E8F0"
+                        android:textSize="10sp" />
+                </LinearLayout>
+
+                <!-- Slider Kepekatan Warna Mata PCB (50%..180%, default 138%) -->
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="3dp"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal">
+
+                    <TextView
+                        android:layout_width="54dp"
+                        android:layout_height="wrap_content"
+                        android:text="Warna"
+                        android:textColor="#86EFAC"
+                        android:textSize="10sp"
+                        android:textStyle="bold" />
+
+                    <SeekBar
+                        android:id="@+id/seekSaturation"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:max="130"
+                        android:progress="88" />
+
+                    <TextView
+                        android:id="@+id/valSaturation"
+                        android:layout_width="34dp"
+                        android:layout_height="wrap_content"
+                        android:fontFamily="monospace"
+                        android:gravity="end"
+                        android:text="138%"
                         android:textColor="#E2E8F0"
                         android:textSize="10sp" />
                 </LinearLayout>
@@ -977,6 +1047,102 @@
                         android:textColor="#F1F5F9"
                         android:textSize="11sp"
                         android:textStyle="bold" />
+                </LinearLayout>
+            </LinearLayout>
+
+            <!-- Mode Deteksi Panas / Titik Cair Konslet MBR (Rosin / Tiner / Flux) -->
+            <LinearLayout
+                android:id="@+id/cardMbrDetector"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginBottom="8dp"
+                android:background="@drawable/bg_tile"
+                android:orientation="vertical"
+                android:padding="6dp">
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="32dp"
+                    android:orientation="horizontal">
+
+                    <TextView
+                        android:id="@+id/btnMbrThermal"
+                        android:layout_width="0dp"
+                        android:layout_height="match_parent"
+                        android:layout_weight="1"
+                        android:background="@drawable/bg_seg_container"
+                        android:clickable="true"
+                        android:focusable="true"
+                        android:gravity="center"
+                        android:text="DETEKSI MBR: OFF"
+                        android:textColor="#FCA5A5"
+                        android:textSize="10sp"
+                        android:textStyle="bold" />
+
+                    <TextView
+                        android:id="@+id/btnMbrReset"
+                        android:layout_width="76dp"
+                        android:layout_height="match_parent"
+                        android:layout_marginStart="5dp"
+                        android:background="@drawable/bg_seg_container"
+                        android:clickable="true"
+                        android:focusable="true"
+                        android:gravity="center"
+                        android:text="ULANG BIDIK"
+                        android:textColor="#FEF08A"
+                        android:textSize="9.5sp"
+                        android:textStyle="bold"
+                        android:visibility="gone" />
+                </LinearLayout>
+
+                <LinearLayout
+                    android:id="@+id/mbrSubPanel"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="5dp"
+                    android:orientation="vertical"
+                    android:visibility="gone">
+
+                    <TextView
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:text="Oles asap gondorukem / tiner / flux tipis di PCB, diamkan, lalu tembak MBR:"
+                        android:textColor="#94A3B8"
+                        android:textSize="8.8sp" />
+
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="3dp"
+                        android:gravity="center_vertical"
+                        android:orientation="horizontal">
+
+                        <TextView
+                            android:layout_width="44dp"
+                            android:layout_height="wrap_content"
+                            android:text="Peka"
+                            android:textColor="#FDBA74"
+                            android:textSize="9.5sp"
+                            android:textStyle="bold" />
+
+                        <SeekBar
+                            android:id="@+id/seekMbrSens"
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_weight="1"
+                            android:max="90"
+                            android:progress="58" />
+
+                        <TextView
+                            android:id="@+id/valMbrSens"
+                            android:layout_width="34dp"
+                            android:layout_height="wrap_content"
+                            android:fontFamily="monospace"
+                            android:gravity="end"
+                            android:text="68%"
+                            android:textColor="#FED7AA"
+                            android:textSize="9.5sp" />
+                    </LinearLayout>
                 </LinearLayout>
             </LinearLayout>
 

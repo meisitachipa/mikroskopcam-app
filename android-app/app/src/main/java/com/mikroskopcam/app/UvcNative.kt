@@ -57,4 +57,34 @@ object UvcNative {
 
     @JvmStatic
     external fun nativeSharpenBitmap(bitmap: Bitmap, strength: Int)
+
+    @JvmStatic
+    external fun nativeCalibrateOpticalBitmap(
+        bitmap: Bitmap,
+        antiRedPercent: Int,
+        saturationPercent: Int,
+        dehazeLevel: Int
+    )
+
+    @JvmStatic
+    external fun nativeProcessMbrThermal(
+        bitmap: Bitmap,
+        resetBaseline: Boolean,
+        sensitivityPercent: Int,
+        outInfo: FloatArray
+    )
+
+    @JvmStatic
+    external fun nativeBitmapToYuv420Planes(
+        bitmap: Bitmap,
+        yBuf: ByteBuffer,
+        yRowStride: Int,
+        uBuf: ByteBuffer,
+        vBuf: ByteBuffer,
+        uvRowStride: Int,
+        uvPixelStride: Int,
+        width: Int,
+        height: Int,
+        mirrorX: Boolean
+    ): Int
 }
